@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.1.1] - 2026-12-14
+
+### Fixed
+
+- **Critical Leak Fix (#2)**: Upgraded `github.com/xykong/iSMC` from `v0.10.2-xykong` to `v0.10.3-xykong` to fix `IOHIDEventSystemConnection` / WindowServer mach-port leaks on every Prometheus scrape:
+  - Release `IOHIDEventSystemClientRef`, copied `CFArrayRef` service lists, `IOHIDEventRef`, and copied `Product` strings in the proper order inside an `@autoreleasepool`.
+  - Reuse a single `IOHIDEventSystemClientRef` per `GetAll()` scrape instead of opening 6 leaked connections per scrape.
+
 ## [1.1.0] - 2025-12-16
 
 ### Major Improvements - Code Modernization
