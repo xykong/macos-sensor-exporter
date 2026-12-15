@@ -28,6 +28,8 @@ _INSTALL_BAK_PLIST=""
 _INSTALL_ORIG_EXISTED=0
 _INSTALL_ORIG_LOADED=0
 _INSTALL_ORIG_RUNNING=0
+_INSTALL_ORIG_PID=""
+_INSTALL_ORIG_LSTART=""
 _INSTALL_ROLLED_BACK=0
 
 print_usage() {
@@ -62,14 +64,71 @@ is_installed() {
     [ -f "$PLIST_PATH" ]
 }
 
+# Parses `launchctl list` to EOF in a single awk invocation (zero SIGPIPE 141), requiring the
+# canonical first non-empty header `PID Status Label` and valid 3+ column rows (R24b).
+# Prints "<load_code>\t0\t<pid>": 0=loaded, 1=confirmed unloaded, 2=query/parse error.
+parse_launchctl_list() {
+    local list_out="" list_parsed="" status_code=""
+    if ! list_out="$(launchctl list 2>/dev/null)"; then
+        printf '2\t0\t\n'
+        return 0
+    fi
+    if ! list_parsed="$(printf '%s\n' "$list_out" | awk -v s="$SERVICE_NAME" '
+        BEGIN { saw_header = 0; first_seen = 0; hit = 0; bad = 0; pid = "" }
+        /^[[:space:]]*$/ { next }
+        {
+            if (first_seen == 0) {
+                first_seen = 1
+                if ($0 ~ /^[[:space:]]*PID[[:space:]]+Status[[:space:]]+Label[[:space:]]*$/) {
+                    saw_header = 1
+                } else {
+                    bad = 1
+                }
+                next
+            }
+            if ($0 ~ /^[[:space:]]*PID[[:space:]]+Status[[:space:]]+Label[[:space:]]*$/) {
+                bad = 1
+                next
+            }
+            if (NF >= 3 && $1 ~ /^(-|[0-9]+)$/ && $2 ~ /^-?[0-9]+$/) {
+                if ($3 == s) {
+                    hit = 1
+                    if ($1 ~ /^[1-9][0-9]*$/) {
+                        pid = $1
+                    }
+                }
+            } else {
+                bad = 1
+            }
+        }
+        END {
+            if (bad != 0 || saw_header == 0) {
+                printf "2\t0\t\n"
+            } else if (hit == 1) {
+                printf "0\t0\t%s\n", pid
+            } else {
+                printf "1\t0\t\n"
+            }
+        }
+    ')"; then
+        printf '2\t0\t\n'
+        return 0
+    fi
+    status_code="${list_parsed%%$'\t'*}"
+    if [ "$status_code" != "0" ] && [ "$status_code" != "1" ] && [ "$status_code" != "2" ]; then
+        printf '2\t0\t\n'
+        return 0
+    fi
+    printf '%s\n' "$list_parsed"
+    return 0
+}
+
 # Single-query service inspection returning "<load_code>\t<running_flag>\t<pid>":
-#   load_code:    0 = confirmed loaded, 1 = confirmed unloaded, 2 = query/parse error
+#   load_code:    0 = confirmed loaded, 1 = confirmed unloaded, 2 = query/parse/inconsistency error
 #   running_flag: 1 ONLY when launchctl print succeeds with top-level `state = running` AND live PID
-#   pid:          numeric PID from the SAME query (empty if none)
-# Reads full launchctl list output to EOF in a single awk invocation (no SIGPIPE 141) and
-# rejects unparseable list text as query error 2 rather than treating it as unloaded.
+#   pid:          numeric PID from the same query (or validated list lookup if print claimed running without PID)
 query_service_state() {
-    local print_out="" parsed="" state="" pid="" running="0"
+    local print_out="" parsed="" state="" pid=""
     if print_out="$(launchctl print "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null)"; then
         parsed="$(printf '%s\n' "$print_out" | awk '
             BEGIN { depth = 0; state = ""; pid = "" }
@@ -94,57 +153,32 @@ query_service_state() {
         ')"
         state="${parsed%%$'\t'*}"
         pid="${parsed#*$'\t'}"
-        if [ "$state" = "running" ] && [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
-            running="1"
+        if [ "$state" = "running" ]; then
+            if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
+                printf '0\t1\t%s\n' "$pid"
+                return 0
+            fi
+            # print reported state=running without a live PID: query validated launchctl list once
+            # to recover PID identity for stop/uninstall; if still unknown, fail as query error 2
+            # (R24d) while NEVER setting running_flag=1 for start/install (R24a).
+            local lq="" lcode="" lrun="" lpid=""
+            lq="$(parse_launchctl_list)"
+            IFS=$'\t' read -r lcode lrun lpid <<< "$lq"
+            if [ "$lcode" = "0" ] && [[ "$lpid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$lpid" 2>/dev/null; then
+                printf '0\t0\t%s\n' "$lpid"
+                return 0
+            fi
+            printf '2\t0\t\n'
+            return 0
         fi
-        printf '0\t%s\t%s\n' "$running" "$pid"
+        printf '0\t0\t%s\n' "$pid"
         return 0
     fi
 
-    local list_out="" list_parsed="" status_code=""
-    if ! list_out="$(launchctl list 2>/dev/null)"; then
-        printf '2\t0\t\n'
-        return 0
-    fi
-    if ! list_parsed="$(printf '%s\n' "$list_out" | awk -v s="$SERVICE_NAME" '
-        BEGIN { hit = 0; bad = 0; pid = "" }
-        /^[[:space:]]*$/ { next }
-        /^[[:space:]]*PID[[:space:]]+Status[[:space:]]+Label[[:space:]]*$/ { next }
-        {
-            if (NF >= 3 && $1 ~ /^(-|[0-9]+)$/ && $2 ~ /^-?[0-9]+$/) {
-                if ($3 == s) {
-                    hit = 1
-                    if ($1 ~ /^[1-9][0-9]*$/) {
-                        pid = $1
-                    }
-                }
-            } else {
-                bad = 1
-            }
-        }
-        END {
-            if (bad != 0) {
-                printf "2\t0\t\n"
-            } else if (hit == 1) {
-                printf "0\t0\t%s\n", pid
-            } else {
-                printf "1\t0\t\n"
-            }
-        }
-    ')"; then
-        printf '2\t0\t\n'
-        return 0
-    fi
-    status_code="${list_parsed%%$'\t'*}"
-    if [ "$status_code" != "0" ] && [ "$status_code" != "1" ] && [ "$status_code" != "2" ]; then
-        printf '2\t0\t\n'
-        return 0
-    fi
-    printf '%s\n' "$list_parsed"
+    parse_launchctl_list
     return 0
 }
 
-# Parses query_service_state output into caller variables via stdout lines or direct helpers.
 get_running_pid() {
     local q="" code="" running="" pid=""
     q="$(query_service_state)"
@@ -184,14 +218,12 @@ is_original_pid_alive() {
     fi
     local cur_lstart=""
     if ! cur_lstart="$(capture_pid_lstart "$pid")"; then
-        # ps failed or returned empty while kill -0 succeeded; re-check kill -0 before deciding.
         if kill -0 "$pid" 2>/dev/null; then
             return 0
         fi
         return 1
     fi
     if [ -n "$orig_lstart" ] && [ "$cur_lstart" != "$orig_lstart" ]; then
-        # Confirmed PID reuse after the original process exited.
         return 1
     fi
     return 0
@@ -239,13 +271,79 @@ unload_existing_service() {
     return 0
 }
 
+_restore_original_registration() {
+    if [ ! -f "$PLIST_PATH" ]; then
+        echo -e "${RED}Rollback error:${NC} cannot restore registration because $PLIST_PATH is missing" >&2
+        return 1
+    fi
+    if ! launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null; then
+        if ! launchctl load -w "$PLIST_PATH" 2>/dev/null; then
+            echo -e "${RED}Rollback error:${NC} original plist is on disk at $PLIST_PATH, but re-registering original ${SERVICE_NAME} in launchd failed" >&2
+            return 1
+        fi
+    fi
+    if [ "$_INSTALL_ORIG_RUNNING" -eq 1 ]; then
+        launchctl kickstart -k "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
+            launchctl start "$SERVICE_NAME" 2>/dev/null || true
+        local rpid=""
+        rpid="$(wait_until_running 10 || true)"
+        if [ -z "$rpid" ]; then
+            echo -e "${RED}Rollback error:${NC} original plist is on disk, but original ${SERVICE_NAME} did not return to state=running with a live PID" >&2
+            return 1
+        fi
+        echo -e "${YELLOW}Rollback:${NC} restored original launchd registration and confirmed running (PID $rpid)" >&2
+    else
+        local rq="" rcode="" rrun="" rpid=""
+        rq="$(query_service_state)"
+        IFS=$'\t' read -r rcode rrun rpid <<< "$rq"
+        if [ "$rcode" != "0" ]; then
+            echo -e "${RED}Rollback error:${NC} original plist is on disk, but launchd did not confirm original ${SERVICE_NAME} loaded" >&2
+            return 1
+        fi
+        echo -e "${YELLOW}Rollback:${NC} restored original launchd registration (loaded)" >&2
+    fi
+    return 0
+}
+
 _install_rollback() {
     if [ "$_INSTALL_ROLLED_BACK" -eq 1 ]; then
         return 0
     fi
     _INSTALL_ROLLED_BACK=1
 
-    # 1. Verify any newly loaded/running job is cleanly unloaded BEFORE touching the restored plist.
+    # Phase "unloading": original plist on disk was never modified, but original service unload
+    # was initiated. Re-query before deciding; only re-register if confirmed unloaded and exited (R24e).
+    if [ "$_INSTALL_PHASE" = "unloading" ]; then
+        local uq="" ucode="" urun="" upid=""
+        uq="$(query_service_state)"
+        IFS=$'\t' read -r ucode urun upid <<< "$uq"
+        if [ "$ucode" = "2" ]; then
+            echo -e "${RED}Rollback error:${NC} launchd state unknown after interrupting unload; original plist untouched at $PLIST_PATH and backup preserved at ${_INSTALL_BAK_PLIST:-none}" >&2
+            return 1
+        elif [ "$ucode" = "0" ]; then
+            echo -e "${YELLOW}Rollback:${NC} original ${SERVICE_NAME} is still loaded and original plist is untouched at $PLIST_PATH" >&2
+            return 0
+        fi
+        # ucode == 1 (unloaded): verify original PID exited before re-registering.
+        if is_original_pid_alive "$_INSTALL_ORIG_PID" "$_INSTALL_ORIG_LSTART"; then
+            echo -e "${RED}Rollback error:${NC} original PID $_INSTALL_ORIG_PID is still alive after unload; refusing to blind-start (backup preserved at ${_INSTALL_BAK_PLIST:-none})" >&2
+            return 1
+        fi
+        if [ "$_INSTALL_ORIG_LOADED" -eq 1 ] && [ "$_INSTALL_ORIG_EXISTED" -eq 1 ]; then
+            if _restore_original_registration; then
+                if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ]; then
+                    rm -f "$_INSTALL_BAK_PLIST"
+                    _INSTALL_BAK_PLIST=""
+                fi
+                return 0
+            fi
+            return 1
+        fi
+        return 0
+    fi
+
+    # Phases "swapping" / "activating":
+    # 1. Verify any newly loaded/running job is cleanly unloaded BEFORE restoring disk state.
     local q="" cur_code="" cur_run="" cur_pid="" cur_lstart=""
     q="$(query_service_state)"
     IFS=$'\t' read -r cur_code cur_run cur_pid <<< "$q"
@@ -268,7 +366,8 @@ _install_rollback() {
         fi
     fi
 
-    # 2. Restore original plist file on disk ONLY after failed new job is confirmed unloaded.
+    # 2. Restore original plist file on disk ONLY after failed new job is confirmed unloaded (R24c, R24f).
+    local orig_file_restored=0
     if [ "$_INSTALL_ORIG_EXISTED" -eq 1 ]; then
         if [ -z "$_INSTALL_BAK_PLIST" ] || [ ! -f "$_INSTALL_BAK_PLIST" ]; then
             echo -e "${RED}Rollback error:${NC} backup plist is missing; cannot restore $PLIST_PATH" >&2
@@ -279,40 +378,21 @@ _install_rollback() {
             return 1
         fi
         _INSTALL_BAK_PLIST=""
+        orig_file_restored=1
         echo -e "${YELLOW}Rollback:${NC} restored original plist file to $PLIST_PATH" >&2
     else
-        rm -f "$PLIST_PATH"
-        echo -e "${YELLOW}Rollback:${NC} removed newly created plist $PLIST_PATH" >&2
+        if [ -e "$PLIST_PATH" ]; then
+            if ! rm -f "$PLIST_PATH" || [ -e "$PLIST_PATH" ]; then
+                echo -e "${RED}Rollback error:${NC} failed to remove unverified new plist $PLIST_PATH" >&2
+                return 1
+            fi
+            echo -e "${YELLOW}Rollback:${NC} removed newly created plist $PLIST_PATH" >&2
+        fi
     fi
 
-    # 3. Restore original launchd registration (and running state if previously running).
-    if [ "$_INSTALL_ORIG_LOADED" -eq 1 ]; then
-        if ! launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null; then
-            if ! launchctl load -w "$PLIST_PATH" 2>/dev/null; then
-                echo -e "${RED}Rollback error:${NC} original plist file was restored to $PLIST_PATH, but re-registering original ${SERVICE_NAME} in launchd failed" >&2
-                return 1
-            fi
-        fi
-        if [ "$_INSTALL_ORIG_RUNNING" -eq 1 ]; then
-            launchctl kickstart -k "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
-                launchctl start "$SERVICE_NAME" 2>/dev/null || true
-            local rpid=""
-            rpid="$(wait_until_running 10 || true)"
-            if [ -z "$rpid" ]; then
-                echo -e "${RED}Rollback error:${NC} original plist file was restored, but original ${SERVICE_NAME} did not return to state=running with a live PID" >&2
-                return 1
-            fi
-            echo -e "${YELLOW}Rollback:${NC} restored original launchd registration and confirmed running (PID $rpid)" >&2
-        else
-            local rq="" rcode="" rrun="" rpid=""
-            rq="$(query_service_state)"
-            IFS=$'\t' read -r rcode rrun rpid <<< "$rq"
-            if [ "$rcode" != "0" ]; then
-                echo -e "${RED}Rollback error:${NC} original plist file was restored, but launchd did not confirm original ${SERVICE_NAME} loaded" >&2
-                return 1
-            fi
-            echo -e "${YELLOW}Rollback:${NC} restored original launchd registration (loaded)" >&2
-        fi
+    # 3. Restore original launchd registration ONLY when an original plist was actually restored (R24e, R24f).
+    if [ "$_INSTALL_ORIG_LOADED" -eq 1 ] && [ "$orig_file_restored" -eq 1 ]; then
+        _restore_original_registration || return 1
     fi
 
     return 0
@@ -328,7 +408,7 @@ _install_cleanup_on_exit() {
         return 0
     fi
 
-    if [ "$_INSTALL_PHASE" = "swapping" ] || [ "$_INSTALL_PHASE" = "activating" ]; then
+    if [ "$_INSTALL_PHASE" = "unloading" ] || [ "$_INSTALL_PHASE" = "swapping" ] || [ "$_INSTALL_PHASE" = "activating" ]; then
         if [ "$_INSTALL_ROLLED_BACK" -eq 0 ]; then
             _install_rollback || true
         fi
@@ -338,7 +418,7 @@ _install_cleanup_on_exit() {
         return 0
     fi
 
-    # Prepare phase (original plist never modified): remove any unused backup copy.
+    # Prepare phase (neither original plist nor existing launchd registration was touched).
     [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ] && rm -f "$_INSTALL_BAK_PLIST"
     _INSTALL_BAK_PLIST=""
 }
@@ -370,6 +450,8 @@ install_service() {
     _INSTALL_ORIG_EXISTED=0
     _INSTALL_ORIG_LOADED=0
     _INSTALL_ORIG_RUNNING=0
+    _INSTALL_ORIG_PID=""
+    _INSTALL_ORIG_LSTART=""
     _INSTALL_ROLLED_BACK=0
     _INSTALL_BAK_PLIST=""
     _INSTALL_TMP_PLIST="$(mktemp "${LAUNCH_AGENTS_DIR}/.${PLIST_FILE}.tmp.XXXXXX")"
@@ -379,8 +461,7 @@ install_service() {
     trap '_install_on_signal TERM' TERM
     trap '_install_on_signal HUP' HUP
 
-    # Render and validate into a temporary file FIRST so an existing plist is never clobbered
-    # if launchctl query or unload fails.
+    # Render and validate new plist into a temp file FIRST (existing plist untouched).
     cp "$LOCAL_PLIST" "$_INSTALL_TMP_PLIST"
     plutil -replace ProgramArguments.0 -string "$BINARY_PATH" "$_INSTALL_TMP_PLIST"
     plutil -replace StandardOutPath -string "$LOG_FILE" "$_INSTALL_TMP_PLIST"
@@ -397,7 +478,25 @@ install_service() {
     if [ "$load_rc" = "2" ]; then
         echo -e "${RED}Error:${NC} failed to query launchd state for ${SERVICE_NAME}; existing plist untouched" >&2
         exit 1
-    elif [ "$load_rc" = "0" ]; then
+    fi
+
+    # R24f: If an existing job is loaded in launchd with NO recoverable plist on disk, abort BEFORE
+    # bootout so we neither strand the existing service nor risk re-registering an unverified plist.
+    if [ "$load_rc" = "0" ] && [ "$_INSTALL_ORIG_EXISTED" -eq 0 ]; then
+        echo -e "${RED}Error:${NC} ${SERVICE_NAME} is currently loaded in launchd, but no recoverable plist exists at $PLIST_PATH; aborting before unload" >&2
+        exit 1
+    fi
+
+    # R24e: Create and verify the backup copy BEFORE issuing bootout/unload.
+    if [ "$_INSTALL_ORIG_EXISTED" -eq 1 ]; then
+        _INSTALL_BAK_PLIST="$(mktemp "${LAUNCH_AGENTS_DIR}/.${PLIST_FILE}.bak.XXXXXX")"
+        if ! cp -p "$PLIST_PATH" "$_INSTALL_BAK_PLIST" || ! cmp -s "$PLIST_PATH" "$_INSTALL_BAK_PLIST"; then
+            echo -e "${RED}Error:${NC} failed to create verified backup of $PLIST_PATH before unload; existing service untouched" >&2
+            exit 1
+        fi
+    fi
+
+    if [ "$load_rc" = "0" ]; then
         _INSTALL_ORIG_LOADED=1
         if [ "$orig_run" = "1" ]; then
             _INSTALL_ORIG_RUNNING=1
@@ -405,21 +504,24 @@ install_service() {
         if [ -n "$prev_pid" ] && kill -0 "$prev_pid" 2>/dev/null; then
             prev_lstart="$(capture_pid_lstart "$prev_pid" || true)"
         fi
+        _INSTALL_ORIG_PID="$prev_pid"
+        _INSTALL_ORIG_LSTART="$prev_lstart"
+
+        # Mark unloading phase BEFORE bootout so any failure or signal between unload and swap
+        # restores original registration safely (R24e).
+        _INSTALL_PHASE="unloading"
         if ! unload_existing_service; then
-            echo -e "${RED}Error:${NC} failed to unload existing ${SERVICE_NAME} before reinstall; existing plist untouched" >&2
+            echo -e "${RED}Error:${NC} failed to unload existing ${SERVICE_NAME} before reinstall" >&2
+            _install_rollback || true
             exit 1
         fi
         local wait_rc=0
         wait_until_unloaded 10 "$prev_pid" "$prev_lstart" || wait_rc=$?
         if [ "$wait_rc" -ne 0 ]; then
-            echo -e "${RED}Error:${NC} existing ${SERVICE_NAME} did not unload/exit cleanly before reinstall; existing plist untouched" >&2
+            echo -e "${RED}Error:${NC} existing ${SERVICE_NAME} did not unload/exit cleanly before reinstall" >&2
+            _install_rollback || true
             exit 1
         fi
-    fi
-
-    if [ "$_INSTALL_ORIG_EXISTED" -eq 1 ]; then
-        _INSTALL_BAK_PLIST="$(mktemp "${LAUNCH_AGENTS_DIR}/.${PLIST_FILE}.bak.XXXXXX")"
-        cp -p "$PLIST_PATH" "$_INSTALL_BAK_PLIST"
     fi
 
     _INSTALL_PHASE="swapping"
@@ -482,7 +584,10 @@ uninstall_service() {
     fi
 
     if [ -f "$PLIST_PATH" ]; then
-        rm -f "$PLIST_PATH"
+        if ! rm -f "$PLIST_PATH" || [ -e "$PLIST_PATH" ]; then
+            echo -e "${RED}Error:${NC} failed to remove plist file $PLIST_PATH" >&2
+            exit 1
+        fi
         echo -e "${GREEN}✓${NC} Removed plist file"
     fi
     echo -e "${GREEN}✓${NC} Service uninstalled"

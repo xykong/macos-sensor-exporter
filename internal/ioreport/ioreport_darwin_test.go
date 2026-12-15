@@ -303,6 +303,34 @@ func TestIOReportResetOverflow64BitIDsAndAnonymousAmbiguity(t *testing.T) {
 			t.Fatalf("R15 Case C (zeroFirst=%v): anonymous channel resumed power derivation after reset_overflow: c2=%+v c3=%+v", zeroFirst, c2.Energy, c3.Energy)
 		}
 	}
+
+	// R15a Case D: Negative + positive anonymous (0,0) records in BOTH arrival orders -> MUST
+	// record proven collision and suppress cross-source power on scrapes 2 & 3 (while keeping named CPU)!
+	for _, negFirst := range []bool{true, false} {
+		negRec := rawBudgetItem{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "J", raw: -1}
+		posRec := rawBudgetItem{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "J", raw: 5}
+		items := []rawBudgetItem{posRec, negRec}
+		if negFirst {
+			items = []rawBudgetItem{negRec, posRec}
+		}
+		rd := replayCBudgetFull(items)
+		if len(rd.anonCollisions) != 1 {
+			t.Fatalf("R15a (negFirst=%v): want 1 proven anonCollision, got %d", negFirst, len(rd.anonCollisions))
+		}
+		cD := NewCollector()
+		d1 := cD.processSampleLocked(t0, rd.samples, rd.resetHashes, rd.resetOverflow, rd.anonCollisions, rd.anonUncertain, rawThrottleSample{}, 0, false)
+		d2 := cD.processSampleLocked(t0.Add(1*time.Second), []rawEnergySample{
+			{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "J", joules: 10},
+			{driverID: 7, channelID: 8, subgroup: "CPU", channel: "CPU Energy", unit: "J", joules: 100},
+		}, nil, false, nil, false, rawThrottleSample{}, 0, false)
+		d3 := cD.processSampleLocked(t0.Add(2*time.Second), []rawEnergySample{
+			{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "J", joules: 30},
+			{driverID: 7, channelID: 8, subgroup: "CPU", channel: "CPU Energy", unit: "J", joules: 105},
+		}, nil, false, nil, false, rawThrottleSample{}, 0, false)
+		if len(d1.Energy) != 0 || len(d2.Energy) != 1 || d2.Energy[0].Channel != "cpu_energy" || len(d3.Energy) != 1 || d3.Energy[0].Channel != "cpu_energy" || !d3.Energy[0].HasPower {
+			t.Fatalf("R15a violation (negFirst=%v): negative-positive anon collision leaked power: d1=%+v d2=%+v d3=%+v", negFirst, d1.Energy, d2.Energy, d3.Energy)
+		}
+	}
 }
 
 // TestIOReportPostFilterUnusableReturnsError verifies P2 R12:

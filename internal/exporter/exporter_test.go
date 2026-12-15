@@ -1115,10 +1115,17 @@ func TestPerCollectorZeroMachPortLeak(t *testing.T) {
 
 	for _, c := range cols {
 		t.Run(c.Name(), func(t *testing.T) {
+			// Pin to one OS thread so Go M-migration across cores does not confound native
+			// leak measurement with one-time per-thread macOS MIG/XPC Mach reply ports (R17a).
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+
 			if cl, ok := c.(Closer); ok {
 				defer cl.Close()
 			}
-			for range 2 {
+			// Bounded warmup + explicit GC cycle so Go runtime / -race GC mark-worker OS threads
+			// allocate their one-time Mach thread ports before steady-state leak windows begin (R17a).
+			for range 10 {
 				s := model.Snapshot{Hardware: hw}
 				if _, err := c.Collect(context.Background(), &s); err != nil {
 					if c.Name() == "ioreport" && !isAS {
@@ -1127,20 +1134,31 @@ func TestPerCollectorZeroMachPortLeak(t *testing.T) {
 					t.Fatalf("collector %q warmup failed: %v", c.Name(), err)
 				}
 			}
+			runtime.GC()
+			const windowIters = 10
 			before := readPorts()
-			const iters = 20
 			var lastSnap model.Snapshot
-			for range iters {
+			for range windowIters {
 				s := model.Snapshot{Hardware: hw}
 				if _, err := c.Collect(context.Background(), &s); err != nil {
-					t.Fatalf("collector %q failed during leak check: %v", c.Name(), err)
+					t.Fatalf("collector %q failed during window 1 leak check: %v", c.Name(), err)
+				}
+				lastSnap = s
+			}
+			mid := readPorts()
+			for range windowIters {
+				s := model.Snapshot{Hardware: hw}
+				if _, err := c.Collect(context.Background(), &s); err != nil {
+					t.Fatalf("collector %q failed during window 2 leak check: %v", c.Name(), err)
 				}
 				lastSnap = s
 			}
 			after := readPorts()
-			delta := int64(after) - int64(before)
-			t.Logf("collector=%s family=%s ports_before=%d ports_after=%d delta=%+d over %d scrapes",
-				c.Name(), hw.Family, before, after, delta, iters)
+			w1Delta := int64(mid) - int64(before)
+			w2Delta := int64(after) - int64(mid)
+			totalDelta := int64(after) - int64(before)
+			t.Logf("collector=%s family=%s ports=%d->%d->%d w1=%+d w2=%+d total=%+d over %d scrapes",
+				c.Name(), hw.Family, before, mid, after, w1Delta, w2Delta, totalDelta, 2*windowIters)
 
 			// Verify expected host telemetry actually produced data (R17).
 			switch c.Name() {
@@ -1165,8 +1183,11 @@ func TestPerCollectorZeroMachPortLeak(t *testing.T) {
 					t.Errorf("storage produced 0 devices")
 				}
 			}
-			if delta > 4 {
-				t.Errorf("collector %q leaked Mach ports: before=%d after=%d delta=%+d over %d scrapes", c.Name(), before, after, delta, iters)
+			// Fail on sustained growth across consecutive windows, excessive total growth,
+			// or exceeding the absolute Mach port ceiling.
+			if w2Delta > 2 || (w1Delta > 2 && w2Delta > 0) || totalDelta > 4 || after > 128 {
+				t.Errorf("collector %q leaked Mach ports: ports=%d->%d->%d w1=%+d w2=%+d total=%+d",
+					c.Name(), before, mid, after, w1Delta, w2Delta, totalDelta)
 			}
 		})
 	}

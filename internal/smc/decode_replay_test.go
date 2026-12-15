@@ -358,6 +358,55 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 		}
 	}
 
+	// 6b. P3 R02e: Single-key inventory (ONLY TB1T sp78/2, 0 other keys, no FNum) switches to ui16/2:
+	// MUST quarantine TB1T BEFORE early return, fail on refresh AND during backoff, then recover cleanly!
+	colSole := NewCollector(false)
+	soleTB := []discoveredEntry{{meta: KeyMeta{Key: "TB1T", DataType: "sp78", DataSize: 2}}}
+	if err := colSole.applyDiscoveryResultLocked(soleTB, nil, false, 0, 0, nil, t0); err != nil {
+		t.Fatalf("sole TB1T init failed: %v", err)
+	}
+	if err := colSole.applyDiscoveryResultLocked(nil, nil, false, 0, 1, map[string]struct{}{"TB1T": {}}, t0.Add(time.Hour)); err == nil {
+		t.Fatalf("R02e violation: quarantining sole key TB1T must return unavailable error")
+	}
+	if colSole.hasUsableInventoryLocked() || !colSole.entries[0].skipRead {
+		t.Fatalf("R02e violation: sole key TB1T must have skipRead=true and unusable inventory")
+	}
+	if err := colSole.ensureDiscovered(context.Background(), 0, platform.FamilyM5, t0.Add(time.Hour+5*time.Second)); err == nil {
+		t.Fatalf("R02e violation: quarantined sole key must continue failing during 15s backoff")
+	}
+	if err := colSole.applyDiscoveryResultLocked(soleTB, nil, false, 0, 0, nil, t0.Add(time.Hour+20*time.Second)); err != nil || !colSole.hasUsableInventoryLocked() || colSole.entries[0].skipRead {
+		t.Fatalf("R02e violation: sole key TB1T failed to recover after valid type returned: err=%v", err)
+	}
+
+	// 6c. P2 R02f: Fan key type mismatch (FNum ui8/1 switches to si8/1):
+	// MUST quarantine FNum in skippedFanKeys so collectFans NEVER decodes 0xFF as 255 fans,
+	// fail when no other usable sensors exist (including during backoff), and recover when ui8/1 returns!
+	if isValidFanKeyType("FNum", "si8") {
+		t.Fatalf("R02f violation: FNum with si8 must be rejected by isValidFanKeyType")
+	}
+	colFanMis := NewCollector(false)
+	fansInit := map[string]KeyMeta{
+		"FNum": {Key: "FNum", DataType: "ui8", DataSize: 1},
+		"F0Ac": {Key: "F0Ac", DataType: "fpe2", DataSize: 2},
+	}
+	if err := colFanMis.applyDiscoveryResultLocked(nil, fansInit, false, 1, 0, nil, t0); err != nil {
+		t.Fatalf("fan init failed: %v", err)
+	}
+	// Refresh where F0Ac is fine but FNum switched to si8 -> typeMismatchKeys["FNum"]:
+	if err := colFanMis.applyDiscoveryResultLocked(nil, map[string]KeyMeta{"F0Ac": fansInit["F0Ac"]}, false, 0, 1, map[string]struct{}{"FNum": {}}, t0.Add(20*time.Second)); err == nil {
+		t.Fatalf("R02f violation: quarantined FNum with no sensor entries must return error")
+	}
+	if colFanMis.isFanKeyUsableLocked("FNum") || colFanMis.hasUsableInventoryLocked() {
+		t.Fatalf("R02f violation: FNum must be quarantined (not usable) after type mismatch")
+	}
+	if err := colFanMis.ensureDiscovered(context.Background(), 0, platform.FamilyM5, t0.Add(25*time.Second)); err == nil {
+		t.Fatalf("R02f violation: quarantined FNum must continue failing during backoff")
+	}
+	// Recovery when FNum returns ui8/1 -> exits skippedFanKeys and becomes usable again!
+	if err := colFanMis.applyDiscoveryResultLocked(nil, fansInit, false, 1, 0, nil, t0.Add(60*time.Second)); err != nil || !colFanMis.isFanKeyUsableLocked("FNum") {
+		t.Fatalf("R02f violation: FNum failed to recover after ui8/1 returned: err=%v usable=%v", err, colFanMis.isFanKeyUsableLocked("FNum"))
+	}
+
 	// 7. R02c: Union-merging two disjoint 8192-key truncated scans MUST stay capped at maxDiscoveredSMCKeys,
 	// AND fanMetas MUST filter strictly to consumed fan keys (never accumulating thousands of F0xx/F1xx keys).
 	colCap := NewCollector(false)

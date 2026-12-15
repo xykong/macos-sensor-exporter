@@ -483,27 +483,39 @@ int mse_ioreport_append_energy_record(
     }
 
     const int is_anon = (driver_id == 0 && channel_id == 0);
+    int proven_anon_collision = 0;
+
+    /* Detect anonymous (0,0) identity collisions BEFORE value filtering so negative, zero,
+     * and positive colliding records in any arrival order are always caught (R15, R15a). */
+    if (is_anon) {
+        int seen_before = 0;
+        for (int i = 0; i < bstate->anon_seen_count; i++) {
+            if (bstate->anon_seen_hashes[i] == id_hash) {
+                seen_before = 1;
+                break;
+            }
+        }
+        if (seen_before) {
+            proven_anon_collision = 1;
+            mse_ior_record_anon_collision(out, id_hash);
+            for (int i = 0; i < out->energy_count; i++) {
+                if (out->energy[i].id_hash == id_hash &&
+                    out->energy[i].driver_id == 0 && out->energy[i].channel_id == 0) {
+                    out->energy[i].ambiguous = 1;
+                }
+            }
+        } else if (bstate->anon_seen_count < MSE_MAX_IOREPORT_RESETS) {
+            bstate->anon_seen_hashes[bstate->anon_seen_count++] = id_hash;
+        } else {
+            out->anon_uncertain = 1;
+        }
+    }
 
     /* Record unique zero observations without consuming positive capacity; signal overflow
      * if >MSE_MAX_IOREPORT_RESETS unique zeros occur so Go invalidates uncertain baselines.
-     * Separately track proven anonymous (0,0) collisions (zero-zero, pos-zero) AND set
-     * anon_uncertain whenever reset_overflow prevents excluding an anonymous collision. */
+     * Negative values never enter energy[] or reset_hashes[] (already checked for anon collision above). */
     if (raw <= 0) {
         if (raw == 0) {
-            if (is_anon) {
-                for (int i = 0; i < out->energy_count; i++) {
-                    if (out->energy[i].id_hash == id_hash &&
-                        out->energy[i].driver_id == 0 && out->energy[i].channel_id == 0) {
-                        out->energy[i].ambiguous = 1;
-                        mse_ior_record_anon_collision(out, id_hash);
-                    }
-                }
-                for (int i = 0; i < bstate->rejected_count; i++) {
-                    if (bstate->rejected_hashes[i] == id_hash && bstate->rejected_is_anon[i]) {
-                        mse_ior_record_anon_collision(out, id_hash);
-                    }
-                }
-            }
             for (int i = 0; i < out->reset_count; i++) {
                 if (out->reset_hashes[i] == id_hash) {
                     if (is_anon && bstate->reset_is_anon[i]) {
@@ -542,7 +554,6 @@ int mse_ioreport_append_energy_record(
         }
     }
 
-    int proven_anon_collision = 0;
     if (is_anon) {
         for (int i = 0; i < out->reset_count; i++) {
             if (out->reset_hashes[i] == id_hash && bstate->reset_is_anon[i]) {

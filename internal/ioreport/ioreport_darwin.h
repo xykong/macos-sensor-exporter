@@ -62,6 +62,8 @@ typedef struct {
     uint64_t rejected_hashes[MSE_MAX_IOREPORT_REJECTED];
     uint8_t  rejected_is_anon[MSE_MAX_IOREPORT_REJECTED];
     uint8_t  reset_is_anon[MSE_MAX_IOREPORT_RESETS];
+    int      anon_seen_count;
+    uint64_t anon_seen_hashes[MSE_MAX_IOREPORT_RESETS];
     int      agg_family_counts[16];
 } mse_ioreport_budget_state_t;
 
