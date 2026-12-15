@@ -575,6 +575,10 @@ _install_rollback() {
     fi
     _INSTALL_TMP_PLIST=""
 
+    trap '_install_on_signal INT' INT
+    trap '_install_on_signal TERM' TERM
+    trap '_install_on_signal HUP' HUP
+
     if [ -n "${_INSTALL_PENDING_SIG:-}" ]; then
         if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ]; then
             echo -e "${YELLOW}Note:${NC} backup of original plist preserved at $_INSTALL_BAK_PLIST" >&2
@@ -584,9 +588,6 @@ _install_rollback() {
         kill -"$pending_sig" $$
     fi
 
-    trap '_install_on_signal INT' INT
-    trap '_install_on_signal TERM' TERM
-    trap '_install_on_signal HUP' HUP
     return "$rb_rc"
 }
 
