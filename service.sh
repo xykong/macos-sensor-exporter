@@ -64,13 +64,86 @@ is_installed() {
     [ -f "$PLIST_PATH" ]
 }
 
+# Validates that a LaunchAgent plist is syntactically valid (plutil -lint), has a root dictionary
+# with string Label strictly equal to SERVICE_NAME, and defines valid launchd.plist(5) launch
+# configuration (non-empty string Program and/or non-empty string-array ProgramArguments) (R24h).
+validate_recoverable_plist() {
+    local plist_file="$1"
+    if [ ! -f "$plist_file" ] || [ ! -r "$plist_file" ]; then
+        return 1
+    fi
+    if ! plutil -lint "$plist_file" >/dev/null 2>&1; then
+        return 1
+    fi
+
+    local label_type="" label_out=""
+    if ! label_type="$(plutil -type Label "$plist_file" 2>/dev/null)" || [ "$label_type" != "string" ]; then
+        return 1
+    fi
+    if ! label_out="$(plutil -extract Label raw -o - "$plist_file" 2>/dev/null; rc=$?; printf 'X'; exit "$rc")"; then
+        return 1
+    fi
+    if [ "$label_out" != "$(printf '%s\nX' "$SERVICE_NAME")" ]; then
+        return 1
+    fi
+
+    local has_launch=0
+    local pa_type="" prog_type=""
+    if pa_type="$(plutil -type ProgramArguments "$plist_file" 2>/dev/null)"; then
+        if [ "$pa_type" != "array" ]; then
+            return 1
+        fi
+        local pa_count=""
+        if ! pa_count="$(plutil -extract ProgramArguments raw -o - "$plist_file" 2>/dev/null)"; then
+            return 1
+        fi
+        if ! [[ "$pa_count" =~ ^[1-9][0-9]*$ ]]; then
+            return 1
+        fi
+        local i=0 elem_type=""
+        while [ "$i" -lt "$pa_count" ]; do
+            if ! elem_type="$(plutil -type "ProgramArguments.${i}" "$plist_file" 2>/dev/null)" || [ "$elem_type" != "string" ]; then
+                return 1
+            fi
+            i=$((i + 1))
+        done
+        local pa0_out=""
+        if ! pa0_out="$(plutil -extract ProgramArguments.0 raw -o - "$plist_file" 2>/dev/null; rc=$?; printf 'X'; exit "$rc")"; then
+            return 1
+        fi
+        if [ "$pa0_out" = "$(printf '\nX')" ] || [ "$pa0_out" = "X" ]; then
+            return 1
+        fi
+        has_launch=1
+    fi
+
+    if prog_type="$(plutil -type Program "$plist_file" 2>/dev/null)"; then
+        if [ "$prog_type" != "string" ]; then
+            return 1
+        fi
+        local prog_out=""
+        if ! prog_out="$(plutil -extract Program raw -o - "$plist_file" 2>/dev/null; rc=$?; printf 'X'; exit "$rc")"; then
+            return 1
+        fi
+        if [ "$prog_out" = "$(printf '\nX')" ] || [ "$prog_out" = "X" ]; then
+            return 1
+        fi
+        has_launch=1
+    fi
+
+    if [ "$has_launch" -ne 1 ]; then
+        return 1
+    fi
+    return 0
+}
+
 # Parses `launchctl list` to EOF in a single awk invocation (zero SIGPIPE 141), requiring the
 # canonical first non-empty header `PID Status Label` and valid 3+ column rows (R24b).
-# Prints "<load_code>\t0\t<pid>": 0=loaded, 1=confirmed unloaded, 2=query/parse error.
+# Prints "<load_code>|0|<pid>|": 0=loaded, 1=confirmed unloaded, 2=query/parse error.
 parse_launchctl_list() {
     local list_out="" list_parsed="" status_code=""
     if ! list_out="$(launchctl list 2>/dev/null)"; then
-        printf '2\t0\t\n'
+        printf '2|0||\n'
         return 0
     fi
     if ! list_parsed="$(printf '%s\n' "$list_out" | awk -v s="$SERVICE_NAME" '
@@ -103,30 +176,35 @@ parse_launchctl_list() {
         }
         END {
             if (bad != 0 || saw_header == 0) {
-                printf "2\t0\t\n"
+                printf "2|0||\n"
             } else if (hit == 1) {
-                printf "0\t0\t%s\n", pid
+                printf "0|0|%s|\n", pid
             } else {
-                printf "1\t0\t\n"
+                printf "1|0||\n"
             }
         }
     ')"; then
-        printf '2\t0\t\n'
+        printf '2|0||\n'
         return 0
     fi
-    status_code="${list_parsed%%$'\t'*}"
+    status_code="${list_parsed%%|*}"
     if [ "$status_code" != "0" ] && [ "$status_code" != "1" ] && [ "$status_code" != "2" ]; then
-        printf '2\t0\t\n'
+        printf '2|0||\n'
         return 0
     fi
     printf '%s\n' "$list_parsed"
     return 0
 }
 
-# Single-query service inspection returning "<load_code>\t<running_flag>\t<pid>":
+# Single-query service inspection returning "<load_code>|<running_flag>|<pid>|<state>":
 #   load_code:    0 = confirmed loaded, 1 = confirmed unloaded, 2 = query/parse/inconsistency error
-#   running_flag: 1 ONLY when launchctl print succeeds with top-level `state = running` AND live PID
-#   pid:          numeric PID from the same query (or validated list lookup if print claimed running without PID)
+#   running_flag: 1 ONLY when launchctl print succeeds with top-level `state = running` AND live PID;
+#                 2 when print claimed running without PID (or print failed) AND validated list
+#                   confirmed a live PID (NEVER satisfies start/install acceptance; preserves
+#                   original running rollback requirement per R24i);
+#                 0 otherwise
+#   pid:          numeric PID from the same query (or validated list lookup)
+#   state:        top-level state from launchctl print (empty when sourced from launchctl list)
 query_service_state() {
     local print_out="" parsed="" state="" pid=""
     if print_out="$(launchctl print "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null)"; then
@@ -134,55 +212,62 @@ query_service_state() {
             BEGIN { depth = 0; state = ""; pid = "" }
             {
                 if (depth <= 1) {
-                    if (state == "" && match($0, /^[[:space:]]*state[[:space:]]*=[[:space:]]*([^[:space:]]+)/)) {
+                    if (state == "" && match($0, /^[[:space:]]*state[[:space:]]*=[[:space:]]*([^[:space:]|]+)/)) {
                         line = $0
                         sub(/^[[:space:]]*state[[:space:]]*=[[:space:]]*/, "", line)
-                        sub(/[[:space:]].*$/, "", line)
+                        sub(/[[:space:]|].*$/, "", line)
                         state = line
                     }
                     if (pid == "" && match($0, /^[[:space:]]*pid[[:space:]]*=[[:space:]]*[1-9][0-9]*[[:space:]]*$/)) {
                         line = $0
                         sub(/^[[:space:]]*pid[[:space:]]*=[[:space:]]*/, "", line)
-                        sub(/[[:space:]].*$/, "", line)
+                        sub(/[[:space:]|].*$/, "", line)
                         pid = line
                     }
                 }
                 depth += gsub(/\{/, "{", $0) - gsub(/\}/, "}", $0)
             }
-            END { printf "%s\t%s\n", state, pid }
+            END { printf "%s|%s\n", state, pid }
         ')"
-        state="${parsed%%$'\t'*}"
-        pid="${parsed#*$'\t'}"
+        state="${parsed%%|*}"
+        pid="${parsed#*|}"
         if [ "$state" = "running" ]; then
             if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
-                printf '0\t1\t%s\n' "$pid"
+                printf '0|1|%s|running\n' "$pid"
                 return 0
             fi
             # print reported state=running without a live PID: query validated launchctl list once
-            # to recover PID identity for stop/uninstall; if still unknown, fail as query error 2
-            # (R24d) while NEVER setting running_flag=1 for start/install (R24a).
-            local lq="" lcode="" lrun="" lpid=""
+            # to recover PID identity for stop/uninstall/rollback (running_flag=2, NEVER 1 for
+            # start/install acceptance); if still unknown, fail as query error 2 (R24d, R24i).
+            local lq="" lcode="" lrun="" lpid="" lstate=""
             lq="$(parse_launchctl_list)"
-            IFS=$'\t' read -r lcode lrun lpid <<< "$lq"
+            IFS='|' read -r lcode lrun lpid lstate <<< "$lq"
             if [ "$lcode" = "0" ] && [[ "$lpid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$lpid" 2>/dev/null; then
-                printf '0\t0\t%s\n' "$lpid"
+                printf '0|2|%s|running\n' "$lpid"
                 return 0
             fi
-            printf '2\t0\t\n'
+            printf '2|0||\n'
             return 0
         fi
-        printf '0\t0\t%s\n' "$pid"
+        printf '0|0|%s|%s\n' "$pid" "$state"
         return 0
     fi
 
-    parse_launchctl_list
+    local lq="" lcode="" lrun="" lpid="" lstate=""
+    lq="$(parse_launchctl_list)"
+    IFS='|' read -r lcode lrun lpid lstate <<< "$lq"
+    if [ "$lcode" = "0" ] && [[ "$lpid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$lpid" 2>/dev/null; then
+        printf '0|2|%s|\n' "$lpid"
+        return 0
+    fi
+    printf '%s|%s|%s|\n' "$lcode" "$lrun" "$lpid"
     return 0
 }
 
 get_running_pid() {
-    local q="" code="" running="" pid=""
+    local q="" code="" running="" pid="" state=""
     q="$(query_service_state)"
-    IFS=$'\t' read -r code running pid <<< "$q"
+    IFS='|' read -r code running pid state <<< "$q"
     if [ "$code" = "0" ] && [ "$running" = "1" ] && [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
         printf '%s\n' "$pid"
         return 0
@@ -247,10 +332,10 @@ wait_until_unloaded() {
     local attempts="${1:-10}"
     local prev_pid="${2:-}"
     local prev_lstart="${3:-}"
-    local q="" code="" running="" cur_pid=""
+    local q="" code="" running="" cur_pid="" cur_state=""
     for _ in $(seq 1 "$attempts"); do
         q="$(query_service_state)"
-        IFS=$'\t' read -r code running cur_pid <<< "$q"
+        IFS='|' read -r code running cur_pid cur_state <<< "$q"
         if [ "$code" = "2" ]; then
             return 2
         fi
@@ -293,9 +378,9 @@ _restore_original_registration() {
         fi
         echo -e "${YELLOW}Rollback:${NC} restored original launchd registration and confirmed running (PID $rpid)" >&2
     else
-        local rq="" rcode="" rrun="" rpid=""
+        local rq="" rcode="" rrun="" rpid="" rstate=""
         rq="$(query_service_state)"
-        IFS=$'\t' read -r rcode rrun rpid <<< "$rq"
+        IFS='|' read -r rcode rrun rpid rstate <<< "$rq"
         if [ "$rcode" != "0" ]; then
             echo -e "${RED}Rollback error:${NC} original plist is on disk, but launchd did not confirm original ${SERVICE_NAME} loaded" >&2
             return 1
@@ -312,41 +397,85 @@ _install_rollback() {
     _INSTALL_ROLLED_BACK=1
 
     # Phase "unloading": original plist on disk was never modified, but original service unload
-    # was initiated. Re-query before deciding; only re-register if confirmed unloaded and exited (R24e).
+    # was initiated (or interrupted mid-teardown). Reuse bounded wait for both label unload and
+    # original PID exit before deciding whether to restore registration (R24e, R24g).
     if [ "$_INSTALL_PHASE" = "unloading" ]; then
-        local uq="" ucode="" urun="" upid=""
-        uq="$(query_service_state)"
-        IFS=$'\t' read -r ucode urun upid <<< "$uq"
-        if [ "$ucode" = "2" ]; then
+        local uwrc=0
+        wait_until_unloaded 10 "$_INSTALL_ORIG_PID" "$_INSTALL_ORIG_LSTART" || uwrc=$?
+        if [ "$uwrc" -eq 2 ]; then
             echo -e "${RED}Rollback error:${NC} launchd state unknown after interrupting unload; original plist untouched at $PLIST_PATH and backup preserved at ${_INSTALL_BAK_PLIST:-none}" >&2
             return 1
-        elif [ "$ucode" = "0" ]; then
-            echo -e "${YELLOW}Rollback:${NC} original ${SERVICE_NAME} is still loaded and original plist is untouched at $PLIST_PATH" >&2
+        fi
+        if [ "$uwrc" -eq 0 ]; then
+            if [ "$_INSTALL_ORIG_LOADED" -eq 1 ] && [ "$_INSTALL_ORIG_EXISTED" -eq 1 ]; then
+                if _restore_original_registration; then
+                    if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ]; then
+                        rm -f "$_INSTALL_BAK_PLIST"
+                        _INSTALL_BAK_PLIST=""
+                    fi
+                    return 0
+                fi
+                return 1
+            fi
             return 0
         fi
-        # ucode == 1 (unloaded): verify original PID exited before re-registering.
-        if is_original_pid_alive "$_INSTALL_ORIG_PID" "$_INSTALL_ORIG_LSTART"; then
-            echo -e "${RED}Rollback error:${NC} original PID $_INSTALL_ORIG_PID is still alive after unload; refusing to blind-start (backup preserved at ${_INSTALL_BAK_PLIST:-none})" >&2
+
+        # Bounded wait did not confirm unload+exit; re-query once to classify persistent loaded
+        # state vs lingering PID vs unknown state (R24g). Never blind-start on timeout/ambiguity.
+        local uq="" ucode="" urun="" upid="" ustate=""
+        uq="$(query_service_state)"
+        IFS='|' read -r ucode urun upid ustate <<< "$uq"
+        if [ "$ucode" = "2" ]; then
+            echo -e "${RED}Rollback error:${NC} launchd state unknown after bounded unload wait; original plist untouched at $PLIST_PATH and backup preserved at ${_INSTALL_BAK_PLIST:-none}" >&2
+            return 1
+        elif [ "$ucode" = "1" ]; then
+            if is_original_pid_alive "$_INSTALL_ORIG_PID" "$_INSTALL_ORIG_LSTART"; then
+                echo -e "${RED}Rollback error:${NC} original PID $_INSTALL_ORIG_PID remained alive after bounded unload wait; refusing to blind-start (backup preserved at ${_INSTALL_BAK_PLIST:-none})" >&2
+                return 1
+            fi
+            if [ "$_INSTALL_ORIG_LOADED" -eq 1 ] && [ "$_INSTALL_ORIG_EXISTED" -eq 1 ]; then
+                if _restore_original_registration; then
+                    if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ]; then
+                        rm -f "$_INSTALL_BAK_PLIST"
+                        _INSTALL_BAK_PLIST=""
+                    fi
+                    return 0
+                fi
+                return 1
+            fi
+            return 0
+        fi
+
+        # ucode == 0: service remained loaded throughout the bounded wait.
+        if [ "$ustate" = "exiting" ]; then
+            echo -e "${RED}Rollback error:${NC} original ${SERVICE_NAME} remained in state=exiting after bounded unload wait; refusing to blind-start (backup preserved at ${_INSTALL_BAK_PLIST:-none})" >&2
             return 1
         fi
-        if [ "$_INSTALL_ORIG_LOADED" -eq 1 ] && [ "$_INSTALL_ORIG_EXISTED" -eq 1 ]; then
-            if _restore_original_registration; then
-                if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ]; then
+        if [ "$_INSTALL_ORIG_RUNNING" -eq 1 ]; then
+            if [ "$urun" = "1" ] && [[ "$upid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$upid" 2>/dev/null; then
+                echo -e "${YELLOW}Rollback:${NC} original ${SERVICE_NAME} remained loaded and confirmed running (PID $upid); original plist untouched at $PLIST_PATH" >&2
+                if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ] && cmp -s "$PLIST_PATH" "$_INSTALL_BAK_PLIST"; then
                     rm -f "$_INSTALL_BAK_PLIST"
                     _INSTALL_BAK_PLIST=""
                 fi
                 return 0
             fi
+            echo -e "${RED}Rollback error:${NC} original ${SERVICE_NAME} remained loaded but is not confirmed state=running with a live PID; refusing to blind-start (backup preserved at ${_INSTALL_BAK_PLIST:-none})" >&2
             return 1
+        fi
+        echo -e "${YELLOW}Rollback:${NC} original ${SERVICE_NAME} remained loaded and original plist is untouched at $PLIST_PATH" >&2
+        if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ] && cmp -s "$PLIST_PATH" "$_INSTALL_BAK_PLIST"; then
+            rm -f "$_INSTALL_BAK_PLIST"
+            _INSTALL_BAK_PLIST=""
         fi
         return 0
     fi
 
     # Phases "swapping" / "activating":
     # 1. Verify any newly loaded/running job is cleanly unloaded BEFORE restoring disk state.
-    local q="" cur_code="" cur_run="" cur_pid="" cur_lstart=""
+    local q="" cur_code="" cur_run="" cur_pid="" cur_state="" cur_lstart=""
     q="$(query_service_state)"
-    IFS=$'\t' read -r cur_code cur_run cur_pid <<< "$q"
+    IFS='|' read -r cur_code cur_run cur_pid cur_state <<< "$q"
     if [ "$cur_code" = "2" ]; then
         echo -e "${RED}Rollback error:${NC} unable to query launchd state for failed new service; backup preserved at ${_INSTALL_BAK_PLIST:-none}" >&2
         return 1
@@ -466,15 +595,18 @@ install_service() {
     plutil -replace ProgramArguments.0 -string "$BINARY_PATH" "$_INSTALL_TMP_PLIST"
     plutil -replace StandardOutPath -string "$LOG_FILE" "$_INSTALL_TMP_PLIST"
     plutil -replace StandardErrorPath -string "$LOG_FILE" "$_INSTALL_TMP_PLIST"
-    plutil -lint "$_INSTALL_TMP_PLIST" >/dev/null
+    if ! validate_recoverable_plist "$_INSTALL_TMP_PLIST"; then
+        echo -e "${RED}Error:${NC} rendered plist template failed validation (syntax, Label=${SERVICE_NAME}, or launch configuration); existing service untouched" >&2
+        exit 1
+    fi
 
     if [ -f "$PLIST_PATH" ]; then
         _INSTALL_ORIG_EXISTED=1
     fi
 
-    local q="" load_rc="" orig_run="" prev_pid="" prev_lstart=""
+    local q="" load_rc="" orig_run="" prev_pid="" orig_state="" prev_lstart=""
     q="$(query_service_state)"
-    IFS=$'\t' read -r load_rc orig_run prev_pid <<< "$q"
+    IFS='|' read -r load_rc orig_run prev_pid orig_state <<< "$q"
     if [ "$load_rc" = "2" ]; then
         echo -e "${RED}Error:${NC} failed to query launchd state for ${SERVICE_NAME}; existing plist untouched" >&2
         exit 1
@@ -496,9 +628,18 @@ install_service() {
         fi
     fi
 
+    # R24h: Before unloading an existing loaded job, verify the byte-verified backup is valid
+    # plist syntax with Label strictly equal to SERVICE_NAME and valid launch configuration.
+    if [ "$load_rc" = "0" ]; then
+        if ! validate_recoverable_plist "$_INSTALL_BAK_PLIST"; then
+            echo -e "${RED}Error:${NC} existing plist at $PLIST_PATH is corrupt, has mismatched Label (expected ${SERVICE_NAME}), or lacks valid launch configuration; aborting before unload so existing service stays untouched" >&2
+            exit 1
+        fi
+    fi
+
     if [ "$load_rc" = "0" ]; then
         _INSTALL_ORIG_LOADED=1
-        if [ "$orig_run" = "1" ]; then
+        if [ "$orig_run" = "1" ] || [ "$orig_run" = "2" ]; then
             _INSTALL_ORIG_RUNNING=1
         fi
         if [ -n "$prev_pid" ] && kill -0 "$prev_pid" 2>/dev/null; then
@@ -561,9 +702,9 @@ install_service() {
 
 uninstall_service() {
     echo "Uninstalling ${SERVICE_NAME} service..."
-    local q="" load_rc="" cur_run="" prev_pid="" prev_lstart=""
+    local q="" load_rc="" cur_run="" prev_pid="" cur_state="" prev_lstart=""
     q="$(query_service_state)"
-    IFS=$'\t' read -r load_rc cur_run prev_pid <<< "$q"
+    IFS='|' read -r load_rc cur_run prev_pid cur_state <<< "$q"
     if [ "$load_rc" = "2" ]; then
         echo -e "${RED}Error:${NC} failed to query launchd state; keeping $PLIST_PATH intact" >&2
         exit 1
@@ -599,9 +740,9 @@ start_service() {
         exit 1
     fi
     echo "Starting ${SERVICE_NAME}..."
-    local q="" load_rc="" cur_run="" cur_pid=""
+    local q="" load_rc="" cur_run="" cur_pid="" cur_state=""
     q="$(query_service_state)"
-    IFS=$'\t' read -r load_rc cur_run cur_pid <<< "$q"
+    IFS='|' read -r load_rc cur_run cur_pid cur_state <<< "$q"
     if [ "$load_rc" = "2" ]; then
         echo -e "${RED}Error:${NC} failed to query launchd state for ${SERVICE_NAME}" >&2
         exit 1
@@ -628,9 +769,9 @@ stop_service() {
         exit 1
     fi
     echo "Stopping ${SERVICE_NAME}..."
-    local q="" load_rc="" cur_run="" prev_pid="" prev_lstart=""
+    local q="" load_rc="" cur_run="" prev_pid="" cur_state="" prev_lstart=""
     q="$(query_service_state)"
-    IFS=$'\t' read -r load_rc cur_run prev_pid <<< "$q"
+    IFS='|' read -r load_rc cur_run prev_pid cur_state <<< "$q"
     if [ "$load_rc" = "2" ]; then
         echo -e "${RED}Error:${NC} failed to query launchd state for ${SERVICE_NAME}" >&2
         exit 1
@@ -668,9 +809,9 @@ show_status() {
         return
     fi
 
-    local q="" load_rc="" cur_run="" cur_pid=""
+    local q="" load_rc="" cur_run="" cur_pid="" cur_state=""
     q="$(query_service_state)"
-    IFS=$'\t' read -r load_rc cur_run cur_pid <<< "$q"
+    IFS='|' read -r load_rc cur_run cur_pid cur_state <<< "$q"
     if [ "$load_rc" = "0" ] && [ "$cur_run" = "1" ] && [ -n "$cur_pid" ]; then
         echo -e "Status: ${GREEN}✓${NC} Running (PID $cur_pid)"
     elif [ "$load_rc" = "0" ]; then

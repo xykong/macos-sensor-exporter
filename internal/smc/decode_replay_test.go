@@ -302,6 +302,36 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 	if ok, mErr := classifyMetaReply(true, 0, "ch8*", 8, true); ok || !mErr {
 		t.Fatalf("known key changing to non-scalar ch8* must be metaErr=true: ok=%v mErr=%v", ok, mErr)
 	}
+	// R02h: Explicit metaStatus separation between transient transport/SMC failures
+	// (metaTransportErr) and successful replies carrying incompatible/non-scalar types
+	// or invalid widths (metaTypeMismatch).
+	if st := classifyMetaStatus(false, 0, "sp78", 2, true); st != metaTransportErr {
+		t.Fatalf("R02h: !krOK must be metaTransportErr, got %v", st)
+	}
+	if st := classifyMetaStatus(true, 0x85, "sp78", 2, true); st != metaTransportErr {
+		t.Fatalf("R02h: smcRes=0x85 must be metaTransportErr, got %v", st)
+	}
+	if st := classifyMetaStatus(true, 0x84, "", 0, true); st != metaTransportErr {
+		t.Fatalf("R02h: known key 0x84 must be metaTransportErr, got %v", st)
+	}
+	if st := classifyMetaStatus(true, 0, "ch8*", 1, true); st != metaTypeMismatch {
+		t.Fatalf("R02h: known key switching to ch8*/1 must be metaTypeMismatch, got %v", st)
+	}
+	if st := classifyMetaStatus(true, 0, "ch8*", 2, true); st != metaTypeMismatch {
+		t.Fatalf("R02h: known key switching to ch8*/2 must be metaTypeMismatch, got %v", st)
+	}
+	if st := classifyMetaStatus(true, 0, "ch8*", 8, false); st != metaIgnored {
+		t.Fatalf("R02h: unknown ch8*/8 must be metaIgnored, got %v", st)
+	}
+	if st := classifyMetaStatus(true, 0, "flt", 2, true); st != metaTypeMismatch {
+		t.Fatalf("R02h: known key scalar width mismatch flt/2 must be metaTypeMismatch, got %v", st)
+	}
+	if st := classifyMetaStatus(true, 0, "flt", 0, true); st != metaTypeMismatch {
+		t.Fatalf("R02h: known key zero width must be metaTypeMismatch, got %v", st)
+	}
+	if st := classifyMetaStatus(true, 0, "sp78", 2, true); st != metaOK {
+		t.Fatalf("R02h: valid sp78/2 must be metaOK, got %v", st)
+	}
 	if ok, mErr := classifyMetaReply(true, 0x85, "flt", 4, true); ok || !mErr {
 		t.Fatalf("R02b violation: known key status 0x85 must be metaErr=true: ok=%v mErr=%v", ok, mErr)
 	}
@@ -405,6 +435,43 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 	// Recovery when FNum returns ui8/1 -> exits skippedFanKeys and becomes usable again!
 	if err := colFanMis.applyDiscoveryResultLocked(nil, fansInit, false, 1, 0, nil, t0.Add(60*time.Second)); err != nil || !colFanMis.isFanKeyUsableLocked("FNum") {
 		t.Fatalf("R02f violation: FNum failed to recover after ui8/1 returned: err=%v usable=%v", err, colFanMis.isFanKeyUsableLocked("FNum"))
+	}
+
+	// 6d. P2 R02g: Split-batch fan recovery while FNum is quarantined — when FNum switches to si8
+	// AND F0Ac is validly verified as ui16/2 in the same scan, F0Ac's new ui16/2 metadata MUST be
+	// persisted before returning the FNum-quarantined error, so a subsequent scan that recovers
+	// FNum while F0Ac index fails uses ui16/2 (4096 RPM) instead of stale fpe2/2 (1024 RPM)!
+	colSplit := NewCollector(false)
+	if err := colSplit.applyDiscoveryResultLocked(nil, map[string]KeyMeta{
+		"FNum": {Key: "FNum", DataType: "ui8", DataSize: 1},
+		"F0Ac": {Key: "F0Ac", DataType: "fpe2", DataSize: 2},
+	}, false, 0, 0, nil, t0); err != nil {
+		t.Fatalf("R02g init failed: %v", err)
+	}
+	// Scan 2: FNum quarantined (si8), F0Ac updated to ui16/2 -> must fail (no usable FNum)
+	// YET persist F0Ac=ui16/2 in fanMetas!
+	if err := colSplit.applyDiscoveryResultLocked(nil, map[string]KeyMeta{
+		"F0Ac": {Key: "F0Ac", DataType: "ui16", DataSize: 2},
+	}, false, 0, 1, map[string]struct{}{"FNum": {}}, t0.Add(20*time.Second)); err == nil {
+		t.Fatalf("R02g: scan with quarantined sole FNum must return error")
+	}
+	if colSplit.hasUsableInventoryLocked() || colSplit.isFanKeyUsableLocked("FNum") {
+		t.Fatalf("R02g: inventory must remain unusable while FNum is quarantined")
+	}
+	if got := colSplit.fanMetas["F0Ac"].DataType; got != "ui16" {
+		t.Fatalf("R02g violation: verified F0Ac ui16/2 was discarded on FNum quarantine, still %q", got)
+	}
+	// Scan 3: FNum recovers ui8/1 while F0Ac index fails -> F0Ac must still have ui16/2!
+	if err := colSplit.applyDiscoveryResultLocked(nil, map[string]KeyMeta{
+		"FNum": {Key: "FNum", DataType: "ui8", DataSize: 1},
+	}, false, 1, 0, nil, t0.Add(60*time.Second)); err != nil {
+		t.Fatalf("R02g split-batch FNum recovery failed: %v", err)
+	}
+	if !colSplit.isFanKeyUsableLocked("FNum") || !colSplit.isFanKeyUsableLocked("F0Ac") {
+		t.Fatalf("R02g: both FNum and F0Ac should be usable after FNum recovery")
+	}
+	if got := colSplit.fanMetas["F0Ac"].DataType; got != "ui16" {
+		t.Fatalf("R02g violation: after split-batch recovery F0Ac DataType=%q, want ui16", got)
 	}
 
 	// 7. R02c: Union-merging two disjoint 8192-key truncated scans MUST stay capped at maxDiscoveredSMCKeys,

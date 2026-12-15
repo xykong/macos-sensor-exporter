@@ -1253,3 +1253,278 @@ func TestRepeatedMultiScrapeInProcess(t *testing.T) {
 		}
 	}
 }
+
+type mockSMCKey struct {
+	key        string
+	indexFail  bool
+	infoKROK   bool
+	infoSMCRes uint8
+	dataType   string
+	dataSize   uint32
+	raw        []byte
+}
+
+type mockSMCDevice struct {
+	mu   sync.Mutex
+	keys []mockSMCKey
+}
+
+func (m *mockSMCDevice) setKeys(keys []mockSMCKey) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keys = append([]mockSMCKey(nil), keys...)
+}
+
+func (m *mockSMCDevice) Open() (uint32, uint32) { return 1, 0 }
+func (m *mockSMCDevice) Close(uint32)           {}
+
+func (m *mockSMCDevice) ReadKeyCount(uint32) (uint32, uint32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return uint32(len(m.keys)), 0
+}
+
+func (m *mockSMCDevice) ReadKeyAtIndex(_ uint32, idx uint32) (string, bool, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if int(idx) >= len(m.keys) {
+		return "", true, false
+	}
+	k := m.keys[idx]
+	if k.indexFail {
+		return "", false, false
+	}
+	return k.key, false, true
+}
+
+func (m *mockSMCDevice) ReadKeyInfo(_ uint32, key string) (string, uint32, uint8, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.keys {
+		if k.key == key {
+			return k.dataType, k.dataSize, k.infoSMCRes, k.infoKROK
+		}
+	}
+	return "", 0, 0x84, true
+}
+
+func (m *mockSMCDevice) ReadBytes(_ uint32, key string, dataSize uint32) ([]byte, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.keys {
+		if k.key == key {
+			if uint32(len(k.raw)) < dataSize {
+				return nil, false
+			}
+			out := make([]byte, dataSize)
+			copy(out, k.raw[:dataSize])
+			return out, true
+		}
+	}
+	return nil, false
+}
+
+// TestSMCSplitBatchFanRecoveryAndNonScalarQuarantineHTTP verifies end-to-end from readMeta
+// through Engine and HTTP Prometheus exposition for R02g (split-batch fan sub-key type update
+// preserved across FNum quarantine) and R02h (same-width non-scalar transitions quarantined
+// while transient transport errors preserve last-good inventory).
+func TestSMCSplitBatchFanRecoveryAndNonScalarQuarantineHTTP(t *testing.T) {
+	scrapeHTTP := func(t *testing.T, h http.Handler) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HTTP %d: %s", rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	t.Run("R02g_split_batch_and_simultaneous_fan_recovery", func(t *testing.T) {
+		now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		dev := &mockSMCDevice{}
+		col := smc.NewCollectorWithDevice(false, dev, func() time.Time { return now })
+		eng := NewEngine([]model.Collector{col}, 0, nil)
+		defer eng.Close()
+		h, _, err := NewHTTPHandler(eng, ServerConfig{MetricsPath: "/metrics", MetricsMode: MetricsModeV2})
+		if err != nil {
+			t.Fatalf("NewHTTPHandler failed: %v", err)
+		}
+
+		// 1. Initial discovery: FNum=1 (ui8/1), F0Ac=fpe2/2 (0x10 0x00 => 1024 RPM).
+		dev.setKeys([]mockSMCKey{
+			{key: "FNum", infoKROK: true, dataType: "ui8", dataSize: 1, raw: []byte{0x01}},
+			{key: "F0Ac", infoKROK: true, dataType: "fpe2", dataSize: 2, raw: []byte{0x10, 0x00}},
+		})
+		body := scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 1`) ||
+			!strings.Contains(body, `macos_sensor_fan_rpm{fan="1",kind="current"} 1024`) {
+			t.Fatalf("step 1 expected success=1 and 1024 RPM, got:\n%s", body)
+		}
+
+		// 2. Refresh after backoff: FNum switches to si8/1 (0xFF), F0Ac verified as ui16/2 (0x10 0x00).
+		now = now.Add(20 * time.Second)
+		dev.setKeys([]mockSMCKey{
+			{key: "FNum", infoKROK: true, dataType: "si8", dataSize: 1, raw: []byte{0xFF}},
+			{key: "F0Ac", infoKROK: true, dataType: "ui16", dataSize: 2, raw: []byte{0x10, 0x00}},
+		})
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 0`) ||
+			strings.Contains(body, `macos_sensor_fans`) ||
+			strings.Contains(body, `macos_sensor_fan_rpm`) {
+			t.Fatalf("step 2 expected success=0 and no fan metrics, got:\n%s", body)
+		}
+
+		// 3. Backoff scrape (before next retry): still success=0, no fan metrics.
+		now = now.Add(5 * time.Second)
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 0`) ||
+			strings.Contains(body, `macos_sensor_fans`) ||
+			strings.Contains(body, `macos_sensor_fan_rpm`) {
+			t.Fatalf("step 3 backoff expected success=0 and no fan metrics, got:\n%s", body)
+		}
+
+		// 4. Split-batch recovery after backoff: FNum returns ui8/1, F0Ac index transiently fails.
+		// MUST report 4096 RPM (using verified ui16/2), NEVER stale 1024 RPM!
+		now = now.Add(60 * time.Second)
+		dev.setKeys([]mockSMCKey{
+			{key: "FNum", infoKROK: true, dataType: "ui8", dataSize: 1, raw: []byte{0x01}},
+			{key: "F0Ac", indexFail: true, infoKROK: true, dataType: "ui16", dataSize: 2, raw: []byte{0x10, 0x00}},
+		})
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 1`) ||
+			!strings.Contains(body, `macos_sensor_fans 1`) ||
+			!strings.Contains(body, `macos_sensor_fan_rpm{fan="1",kind="current"} 4096`) {
+			t.Fatalf("R02g violation: split-batch recovery expected success=1 and 4096 RPM, got:\n%s", body)
+		}
+
+		// 5. Simultaneous recovery control: both FNum and F0Ac discovered -> identical 4096 RPM.
+		now = now.Add(2 * time.Minute)
+		dev.setKeys([]mockSMCKey{
+			{key: "FNum", infoKROK: true, dataType: "ui8", dataSize: 1, raw: []byte{0x01}},
+			{key: "F0Ac", infoKROK: true, dataType: "ui16", dataSize: 2, raw: []byte{0x10, 0x00}},
+		})
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 1`) ||
+			!strings.Contains(body, `macos_sensor_fan_rpm{fan="1",kind="current"} 4096`) {
+			t.Fatalf("simultaneous recovery control expected 4096 RPM, got:\n%s", body)
+		}
+	})
+
+	t.Run("R02h_non_scalar_fnum_ch8_1_quarantined", func(t *testing.T) {
+		now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		dev := &mockSMCDevice{}
+		col := smc.NewCollectorWithDevice(false, dev, func() time.Time { return now })
+		eng := NewEngine([]model.Collector{col}, 0, nil)
+		defer eng.Close()
+		h, _, err := NewHTTPHandler(eng, ServerConfig{MetricsPath: "/metrics", MetricsMode: MetricsModeV2})
+		if err != nil {
+			t.Fatalf("NewHTTPHandler failed: %v", err)
+		}
+
+		// 1. Initial FNum ui8/1 = 1.
+		dev.setKeys([]mockSMCKey{
+			{key: "FNum", infoKROK: true, dataType: "ui8", dataSize: 1, raw: []byte{0x01}},
+		})
+		body := scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 1`) ||
+			!strings.Contains(body, `macos_sensor_fans 1`) {
+			t.Fatalf("initial FNum scrape failed:\n%s", body)
+		}
+
+		// 2. FNum switches to same-width non-scalar ch8*/1 with 0xFF -> MUST quarantine (NO 255 fans!).
+		now = now.Add(20 * time.Second)
+		dev.setKeys([]mockSMCKey{
+			{key: "FNum", infoKROK: true, dataType: "ch8*", dataSize: 1, raw: []byte{0xFF}},
+		})
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 0`) ||
+			strings.Contains(body, `macos_sensor_fans`) {
+			t.Fatalf("R02h violation: non-scalar ch8*/1 FNum published fan_count:\n%s", body)
+		}
+
+		// 3. Backoff scrape: still quarantined, NO 255 fans!
+		now = now.Add(5 * time.Second)
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 0`) ||
+			strings.Contains(body, `macos_sensor_fans`) {
+			t.Fatalf("R02h violation: backoff non-scalar FNum published fan_count:\n%s", body)
+		}
+
+		// 4. Recovery back to ui8/1 = 1.
+		now = now.Add(60 * time.Second)
+		dev.setKeys([]mockSMCKey{
+			{key: "FNum", infoKROK: true, dataType: "ui8", dataSize: 1, raw: []byte{0x01}},
+		})
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 1`) ||
+			!strings.Contains(body, `macos_sensor_fans 1`) {
+			t.Fatalf("R02h recovery for FNum failed:\n%s", body)
+		}
+	})
+
+	t.Run("R02h_non_scalar_sole_tb1t_ch8_2_and_transport_error_control", func(t *testing.T) {
+		now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		dev := &mockSMCDevice{}
+		col := smc.NewCollectorWithDevice(false, dev, func() time.Time { return now })
+		eng := NewEngine([]model.Collector{col}, 0, nil)
+		defer eng.Close()
+		h, _, err := NewHTTPHandler(eng, ServerConfig{MetricsPath: "/metrics", MetricsMode: MetricsModeV2})
+		if err != nil {
+			t.Fatalf("NewHTTPHandler failed: %v", err)
+		}
+
+		// 1. Initial sole TB1T sp78/2 = 34 °C (0x22 0x00).
+		dev.setKeys([]mockSMCKey{
+			{key: "TB1T", infoKROK: true, dataType: "sp78", dataSize: 2, raw: []byte{0x22, 0x00}},
+		})
+		body := scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 1`) ||
+			!strings.Contains(body, `macos_sensor_temperature_celsius{group="battery",key="TB1T",sensor="battery_tb1t",source="smc"} 34`) {
+			t.Fatalf("initial TB1T scrape expected 34 C, got:\n%s", body)
+		}
+
+		// 2. Periodic refresh hits transient SMC busy status (0x85) -> transport error MUST keep
+		// cached TB1T usable (34 C) and schedule short 15s retry (not 30m).
+		now = now.Add(31 * time.Minute)
+		dev.setKeys([]mockSMCKey{
+			{key: "TB1T", infoKROK: true, infoSMCRes: 0x85, dataType: "", dataSize: 0, raw: []byte{0x22, 0x00}},
+		})
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 1`) ||
+			!strings.Contains(body, `macos_sensor_temperature_celsius{group="battery",key="TB1T",sensor="battery_tb1t",source="smc"} 34`) {
+			t.Fatalf("R02h transport-error control should preserve cached TB1T 34 C, got:\n%s", body)
+		}
+
+		// 3. Short retry after 20s sees TB1T switch to same-width non-scalar ch8*/2 (0x2B 0x00 = 43 if misdecoded)
+		// -> MUST quarantine immediately, NO 43 C!
+		now = now.Add(20 * time.Second)
+		dev.setKeys([]mockSMCKey{
+			{key: "TB1T", infoKROK: true, dataType: "ch8*", dataSize: 2, raw: []byte{0x2B, 0x00}},
+		})
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 0`) ||
+			strings.Contains(body, `macos_sensor_temperature_celsius`) {
+			t.Fatalf("R02h violation: non-scalar ch8*/2 TB1T published temperature:\n%s", body)
+		}
+
+		// 4. Backoff scrape (5s later): still quarantined, NO 43 C!
+		now = now.Add(5 * time.Second)
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 0`) ||
+			strings.Contains(body, `macos_sensor_temperature_celsius`) {
+			t.Fatalf("R02h violation: backoff non-scalar TB1T published temperature:\n%s", body)
+		}
+
+		// 5. Recovery after backoff: TB1T returns sp78/2 = 34 °C.
+		now = now.Add(60 * time.Second)
+		dev.setKeys([]mockSMCKey{
+			{key: "TB1T", infoKROK: true, dataType: "sp78", dataSize: 2, raw: []byte{0x22, 0x00}},
+		})
+		body = scrapeHTTP(t, h)
+		if !strings.Contains(body, `macos_sensor_exporter_collector_success{collector="smc"} 1`) ||
+			!strings.Contains(body, `macos_sensor_temperature_celsius{group="battery",key="TB1T",sensor="battery_tb1t",source="smc"} 34`) {
+			t.Fatalf("R02h recovery for TB1T expected 34 C, got:\n%s", body)
+		}
+	})
+}

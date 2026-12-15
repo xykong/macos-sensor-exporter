@@ -38,12 +38,87 @@ type discoveredEntry struct {
 	skipRead bool // true when a known key reported an inapplicable type and awaits short recheck
 }
 
+// RawDevice abstracts the low-level AppleSMC C calls so Collector discovery, quarantine,
+// and scrape logic can be deterministically replayed end-to-end in unit and HTTP tests
+// without altering production CGo behavior.
+type RawDevice interface {
+	Open() (conn uint32, kr uint32)
+	Close(conn uint32)
+	ReadKeyCount(conn uint32) (count uint32, kr uint32)
+	ReadKeyAtIndex(conn uint32, index uint32) (key string, notFound bool, krOK bool)
+	ReadKeyInfo(conn uint32, key string) (dataType string, dataSize uint32, smcRes uint8, krOK bool)
+	ReadBytes(conn uint32, key string, dataSize uint32) ([]byte, bool)
+}
+
+type cgoDevice struct{}
+
+func (cgoDevice) Open() (uint32, uint32) {
+	var conn C.io_connect_t
+	kr := C.mse_smc_open(&conn)
+	return uint32(conn), uint32(kr)
+}
+
+func (cgoDevice) Close(conn uint32) {
+	C.mse_smc_close(C.io_connect_t(conn))
+}
+
+func (cgoDevice) ReadKeyCount(conn uint32) (uint32, uint32) {
+	var keyCount C.uint32_t
+	kr := C.mse_smc_read_key_count(C.io_connect_t(conn), &keyCount)
+	return uint32(keyCount), uint32(kr)
+}
+
+func (cgoDevice) ReadKeyAtIndex(conn uint32, index uint32) (string, bool, bool) {
+	var keyBuf [5]C.char
+	kr := C.mse_smc_read_key_at_index(C.io_connect_t(conn), C.uint32_t(index), &keyBuf[0])
+	if kr != C.KERN_SUCCESS {
+		return "", kr == C.kIOReturnNotFound, false
+	}
+	// Copy exact 4 bytes rather than stopping at embedded NULs.
+	return string(C.GoBytes(unsafe.Pointer(&keyBuf[0]), 4)), false, true
+}
+
+func (cgoDevice) ReadKeyInfo(conn uint32, key string) (string, uint32, uint8, bool) {
+	if len(key) != 4 {
+		return "", 0, 0, false
+	}
+	var ckey [4]C.char
+	for i := range 4 {
+		ckey[i] = C.char(key[i])
+	}
+	var cmeta C.mse_smc_key_meta_t
+	var smcRes C.uint8_t
+	kr := C.mse_smc_read_key_info(C.io_connect_t(conn), &ckey[0], &cmeta, &smcRes)
+	if kr != C.KERN_SUCCESS {
+		return "", 0, uint8(smcRes), false
+	}
+	return NormalizeType(C.GoString(&cmeta.data_type[0])), uint32(cmeta.data_size), uint8(smcRes), true
+}
+
+func (cgoDevice) ReadBytes(conn uint32, key string, dataSize uint32) ([]byte, bool) {
+	if len(key) != 4 || dataSize == 0 || dataSize > 32 {
+		return nil, false
+	}
+	var ckey [4]C.char
+	for i := range 4 {
+		ckey[i] = C.char(key[i])
+	}
+	var cval C.mse_smc_value_t
+	kr := C.mse_smc_read_bytes(C.io_connect_t(conn), &ckey[0], C.uint32_t(dataSize), &cval)
+	if kr != C.KERN_SUCCESS || cval.smc_result != 0 || cval.data_size != C.uint32_t(dataSize) {
+		return nil, false
+	}
+	return C.GoBytes(unsafe.Pointer(&cval.bytes[0]), C.int(cval.data_size)), true
+}
+
 // Collector reads hardware sensors from AppleSMC using dynamic key discovery
 // and a single open/close per scrape. Retains the richest last-good inventory,
 // retries partial/incomplete scans with bounded backoff, and refreshes periodically
 // or after repeated degraded reads.
 type Collector struct {
 	discoverAll bool
+	dev         RawDevice
+	nowFn       func() time.Time
 
 	mu                       sync.Mutex
 	discoveryComplete        bool
@@ -59,11 +134,33 @@ type Collector struct {
 
 // NewCollector creates a clean-room AppleSMC collector.
 func NewCollector(discoverAll bool) *Collector {
+	return NewCollectorWithDevice(discoverAll, nil, nil)
+}
+
+// NewCollectorWithDevice creates an AppleSMC collector using an injected RawDevice and clock
+// (nil defaults to the native CGo AppleSMC implementation and time.Now).
+func NewCollectorWithDevice(discoverAll bool, dev RawDevice, nowFn func() time.Time) *Collector {
 	return &Collector{
 		discoverAll:    discoverAll,
+		dev:            dev,
+		nowFn:          nowFn,
 		fanMetas:       make(map[string]KeyMeta),
 		skippedFanKeys: make(map[string]struct{}),
 	}
+}
+
+func (c *Collector) device() RawDevice {
+	if c.dev != nil {
+		return c.dev
+	}
+	return cgoDevice{}
+}
+
+func (c *Collector) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
 }
 
 func (c *Collector) Name() string         { return "smc" }
@@ -96,79 +193,92 @@ func isValidFanKeyType(k, dataType string) bool {
 	return IsNumericType(t)
 }
 
-// classifyMetaReply separates valid decodable scalar metadata (ok=true), explicitly unsupported
-// keys (0x84 kSMCKeyNotFound or non-scalar types on unknown keys -> ok=false, metaErr=false),
-// and abnormal SMC/transport/width failures (non-KERN_SUCCESS, non-0x84 SMC status, out-of-bounds
-// width >32, scalar width mismatch such as flt with size 1 or 33, or invalid reply on a previously
-// known key -> metaErr=true).
-func classifyMetaReply(krOK bool, smcRes uint8, dataType string, dataSize uint32, isKnown bool) (ok bool, metaErr bool) {
+type metaStatus uint8
+
+const (
+	// metaOK indicates valid scalar metadata matching ExpectedScalarWidth.
+	metaOK metaStatus = iota
+	// metaIgnored indicates a confirmed absent (0x84) or non-scalar/zero-size unknown key.
+	metaIgnored
+	// metaTransportErr indicates a kernel/IOKit transport failure or abnormal SMC status code;
+	// keep prior cached key intact and schedule a short retry without quarantining.
+	metaTransportErr
+	// metaTypeMismatch indicates a successful kernel + SMC reply (krOK && smcRes==0) whose
+	// reported type or byte width is incompatible (non-scalar on a known key, invalid width,
+	// or scalar width mismatch). Known keys entering this state MUST be quarantined in
+	// typeMismatchKeys so same-width raw bytes are never misdecoded under the old type (R02h).
+	metaTypeMismatch
+)
+
+// classifyMetaStatus separates valid decodable scalar metadata (metaOK), confirmed absent or
+// non-scalar unknown keys (metaIgnored), transient kernel/SMC transport errors (metaTransportErr),
+// and explicit incompatible type/width replies on a successful metadata read (metaTypeMismatch).
+func classifyMetaStatus(krOK bool, smcRes uint8, dataType string, dataSize uint32, isKnown bool) metaStatus {
 	if !krOK {
-		return false, true
+		return metaTransportErr
 	}
 	if smcRes != 0 {
 		if smcRes == smcResultKeyNotFound && !isKnown {
-			return false, false
+			return metaIgnored
 		}
-		return false, true
+		return metaTransportErr
 	}
 	if dataSize == 0 || dataSize > 32 {
 		if isKnown || dataSize > 32 {
-			return false, true
+			return metaTypeMismatch
 		}
-		return false, false
+		return metaIgnored
 	}
 	wantSize, scalarType := ExpectedScalarWidth(dataType)
 	if !scalarType {
 		if isKnown {
-			return false, true
+			return metaTypeMismatch
 		}
-		return false, false
+		return metaIgnored
 	}
 	if dataSize != wantSize {
-		return false, true
+		return metaTypeMismatch
 	}
-	return true, false
+	return metaOK
 }
 
-// readMeta separates kernel/abnormal SMC metadata errors (metaErr=true) from confirmed
-// absent or non-scalar keys (metaErr=false, ok=false).
-func readMeta(conn C.io_connect_t, key string, isKnown bool) (meta KeyMeta, ok bool, metaErr bool) {
+// classifyMetaReply preserves the (ok, metaErr) summary view over classifyMetaStatus.
+func classifyMetaReply(krOK bool, smcRes uint8, dataType string, dataSize uint32, isKnown bool) (ok bool, metaErr bool) {
+	switch classifyMetaStatus(krOK, smcRes, dataType, dataSize, isKnown) {
+	case metaOK:
+		return true, false
+	case metaIgnored:
+		return false, false
+	default:
+		return false, true
+	}
+}
+
+// readMeta reads and classifies AppleSMC key metadata, distinguishing transient transport
+// failures (metaTransportErr) from successful replies carrying an incompatible type/width
+// (metaTypeMismatch) so known keys cannot be misdecoded on same-width non-scalar transitions (R02h).
+func (c *Collector) readMeta(conn uint32, key string, isKnown bool) (KeyMeta, metaStatus) {
 	if len(key) != 4 {
-		return KeyMeta{}, false, false
+		return KeyMeta{}, metaIgnored
 	}
-	var ckey [4]C.char
-	for i := range 4 {
-		ckey[i] = C.char(key[i])
-	}
-	var cmeta C.mse_smc_key_meta_t
-	var smcRes C.uint8_t
-	kr := C.mse_smc_read_key_info(conn, &ckey[0], &cmeta, &smcRes)
-	dt := NormalizeType(C.GoString(&cmeta.data_type[0]))
-	ok, metaErr = classifyMetaReply(kr == C.KERN_SUCCESS, uint8(smcRes), dt, uint32(cmeta.data_size), isKnown)
-	if !ok {
-		return KeyMeta{}, false, metaErr
+	dt, dataSize, smcRes, krOK := c.device().ReadKeyInfo(conn, key)
+	dt = NormalizeType(dt)
+	status := classifyMetaStatus(krOK, smcRes, dt, dataSize, isKnown)
+	if status != metaOK {
+		return KeyMeta{}, status
 	}
 	return KeyMeta{
 		Key:      key,
 		DataType: dt,
-		DataSize: uint32(cmeta.data_size),
-	}, true, false
+		DataSize: dataSize,
+	}, metaOK
 }
 
-func readRawBytes(conn C.io_connect_t, meta KeyMeta) ([]byte, bool) {
+func (c *Collector) readRawBytes(conn uint32, meta KeyMeta) ([]byte, bool) {
 	if len(meta.Key) != 4 || meta.DataSize == 0 || meta.DataSize > 32 {
 		return nil, false
 	}
-	var ckey [4]C.char
-	for i := range 4 {
-		ckey[i] = C.char(meta.Key[i])
-	}
-	var cval C.mse_smc_value_t
-	kr := C.mse_smc_read_bytes(conn, &ckey[0], C.uint32_t(meta.DataSize), &cval)
-	if kr != C.KERN_SUCCESS || cval.smc_result != 0 || cval.data_size != C.uint32_t(meta.DataSize) {
-		return nil, false
-	}
-	return C.GoBytes(unsafe.Pointer(&cval.bytes[0]), C.int(cval.data_size)), true
+	return c.device().ReadBytes(conn, meta.Key, meta.DataSize)
 }
 
 func (c *Collector) isFanKeyUsableLocked(k string) bool {
@@ -216,20 +326,28 @@ func (c *Collector) applyDiscoveryResultLocked(
 	now time.Time,
 ) error {
 	// Keep only actually consumed fan keys (FNum, Ftst, F<0-9><Ac|Mn|Mx|Tg|Md|md>) so fanMetas
-	// stays strictly bounded (<= 62 entries) even under crafted partial scans.
+	// stays strictly bounded (<= 62 entries) even under crafted partial scans. Explicit
+	// typeMismatchKeys always take precedence over filteredFans.
 	filteredFans := make(map[string]KeyMeta, len(newFans))
 	for k, v := range newFans {
-		if isConsumedFanKey(k) {
-			filteredFans[k] = v
+		if !isConsumedFanKey(k) {
+			continue
 		}
+		if _, mismatch := typeMismatchKeys[k]; mismatch {
+			continue
+		}
+		filteredFans[k] = v
 	}
 
+	if c.fanMetas == nil {
+		c.fanMetas = make(map[string]KeyMeta, len(filteredFans))
+	}
 	if c.skippedFanKeys == nil {
 		c.skippedFanKeys = make(map[string]struct{})
 	}
 	// Apply explicit type-mismatch isolation BEFORE any early return so even a single-key
-	// inventory whose sole key (e.g. TB1T or FNum) switched to an inapplicable scalar type
-	// is immediately quarantined from decoding under its old type (R02e, R02f).
+	// inventory whose sole key (e.g. TB1T or FNum) switched to an incompatible type
+	// is immediately quarantined from decoding under its old type (R02e, R02f, R02h).
 	if len(typeMismatchKeys) > 0 {
 		for i := range c.entries {
 			if _, mismatch := typeMismatchKeys[c.entries[i].meta.Key]; mismatch {
@@ -242,28 +360,24 @@ func (c *Collector) applyDiscoveryResultLocked(
 			}
 		}
 	}
-	// Any fan key validly verified in this scan exits type-mismatch quarantine.
-	for k := range filteredFans {
-		delete(c.skippedFanKeys, k)
-	}
 
-	// A truncated scan or any index/metadata transport error is NEVER marked complete.
-	complete := !truncated && indexErrors == 0 && metaErrors == 0 && len(newEntries) > 0
+	// A truncated scan or any index/metadata/type-mismatch error is NEVER marked complete.
+	complete := !truncated && indexErrors == 0 && metaErrors == 0 && len(typeMismatchKeys) == 0 && len(newEntries) > 0
 	_, newHasFNum := filteredFans["FNum"]
 
 	if len(newEntries) == 0 && !newHasFNum {
-		// Preserve any valid fan sub-keys into fanMetas when a prior usable inventory (e.g. FNum)
-		// already exists, while never treating fan sub-keys without usable FNum as standalone inventory.
+		// Merge freshly verified consumed fan sub-keys (and clear their quarantine) BEFORE
+		// evaluating hasUsableInventoryLocked so verified type updates (e.g. F0Ac fpe2 -> ui16)
+		// are never dropped when FNum is temporarily quarantined (R02g).
+		// Fan sub-keys alone still fail hasUsableInventoryLocked() and collectFans without FNum.
+		for k, v := range filteredFans {
+			c.fanMetas[k] = v
+			delete(c.skippedFanKeys, k)
+		}
 		c.discoveryComplete = false
 		c.scheduleIncompleteRetryLocked(now)
 		if !c.hasUsableInventoryLocked() {
 			return fmt.Errorf("AppleSMC discovery yielded 0 usable sensor keys or FNum (indexErrors=%d metaErrors=%d)", indexErrors, metaErrors)
-		}
-		if c.fanMetas == nil {
-			c.fanMetas = make(map[string]KeyMeta, len(filteredFans))
-		}
-		for k, v := range filteredFans {
-			c.fanMetas[k] = v
 		}
 		return nil
 	}
@@ -291,6 +405,9 @@ func (c *Collector) applyDiscoveryResultLocked(
 		// so partial scans never drop known keys or grow retained inventory unboundedly.
 		recentByKey := make(map[string]discoveredEntry, len(newEntries))
 		for _, e := range newEntries {
+			if _, mismatch := typeMismatchKeys[e.meta.Key]; mismatch {
+				continue
+			}
 			e.skipRead = false
 			recentByKey[e.meta.Key] = e
 		}
@@ -338,11 +455,9 @@ func (c *Collector) applyDiscoveryResultLocked(
 		})
 		c.entries = merged
 
-		if c.fanMetas == nil {
-			c.fanMetas = make(map[string]KeyMeta, len(filteredFans))
-		}
 		for k, v := range filteredFans {
 			c.fanMetas[k] = v
+			delete(c.skippedFanKeys, k)
 		}
 	}
 	if _, hasFNum := c.fanMetas["FNum"]; hasFNum {
@@ -373,7 +488,7 @@ func (c *Collector) scheduleIncompleteRetryLocked(now time.Time) {
 	c.nextRediscoverAt = now.Add(c.incompleteBackoff)
 }
 
-func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, fam platform.Family, now time.Time) error {
+func (c *Collector) ensureDiscovered(ctx context.Context, conn uint32, fam platform.Family, now time.Time) error {
 	if !c.shouldRunDiscoveryLocked(now) {
 		if !c.hasUsableInventoryLocked() {
 			return fmt.Errorf("AppleSMC sensor inventory unavailable (next discovery retry in %s)",
@@ -385,15 +500,16 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 		return err
 	}
 
-	var keyCount C.uint32_t
-	if kr := C.mse_smc_read_key_count(conn, &keyCount); kr != C.KERN_SUCCESS {
+	dev := c.device()
+	keyCount, kr := dev.ReadKeyCount(conn)
+	if kr != uint32(C.KERN_SUCCESS) {
 		c.discoveryComplete = false
 		c.scheduleIncompleteRetryLocked(now)
 		if c.hasUsableInventoryLocked() {
 			// Retain last-good inventory when a periodic refresh hits a transient #KEY failure.
 			return nil
 		}
-		return fmt.Errorf("failed to read SMC #KEY count (kr=0x%x)", uint32(kr))
+		return fmt.Errorf("failed to read SMC #KEY count (kr=0x%x)", kr)
 	}
 	if keyCount == 0 {
 		c.discoveryComplete = false
@@ -431,16 +547,13 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 			// Do not latch partial discovery on cancellation.
 			return ctx.Err()
 		}
-		var keyBuf [5]C.char
-		kr := C.mse_smc_read_key_at_index(conn, C.uint32_t(i), &keyBuf[0])
-		if kr != C.KERN_SUCCESS {
-			if kr != C.kIOReturnNotFound {
+		k, notFound, krOK := dev.ReadKeyAtIndex(conn, uint32(i))
+		if !krOK {
+			if !notFound {
 				indexErrors++
 			}
 			continue
 		}
-		// Copy exact 4 bytes rather than stopping at embedded NULs.
-		k := string(C.GoBytes(unsafe.Pointer(&keyBuf[0]), 4))
 		if len(k) != 4 {
 			continue
 		}
@@ -451,18 +564,28 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 		_, isKnown := knownKeys[k]
 
 		// Only inspect metadata for candidate sensor prefixes (T, P, V, I) and consumed fan keys.
-		// If a previously verified known key reports an inapplicable scalar type (e.g. a known
-		// temperature key returning flag/ui16), record metaErrors so the refresh stays incomplete
-		// and schedules a short retry instead of dropping the key for 30 minutes (R02e).
+		// Distinguish transient transport/SMC status errors (metaTransportErr: keep last-good key
+		// and retry shortly) from successful replies reporting an incompatible/non-scalar type or
+		// width (metaTypeMismatch / inapplicable scalar type: quarantine known key in
+		// typeMismatchKeys so same-width bytes are never decoded under the old type, R02e/R02f/R02h).
 		switch k[0] {
 		case 'F':
 			if isConsumedFanKey(k) {
-				meta, ok, mErr := readMeta(conn, k, isKnown)
-				if mErr {
+				meta, status := c.readMeta(conn, k, isKnown)
+				switch status {
+				case metaTransportErr:
 					metaErrors++
 					continue
+				case metaTypeMismatch:
+					metaErrors++
+					if isKnown {
+						typeMismatchKeys[k] = struct{}{}
+					}
+					continue
+				case metaIgnored:
+					continue
 				}
-				if !ok || !isValidFanKeyType(k, meta.DataType) {
+				if !isValidFanKeyType(k, meta.DataType) {
 					if isKnown {
 						metaErrors++
 						typeMismatchKeys[k] = struct{}{}
@@ -472,12 +595,21 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 				fanMetas[k] = meta
 			}
 		case 'T', 'P', 'V', 'I':
-			meta, ok, mErr := readMeta(conn, k, isKnown)
-			if mErr {
+			meta, status := c.readMeta(conn, k, isKnown)
+			switch status {
+			case metaTransportErr:
 				metaErrors++
 				continue
+			case metaTypeMismatch:
+				metaErrors++
+				if isKnown {
+					typeMismatchKeys[k] = struct{}{}
+				}
+				continue
+			case metaIgnored:
+				continue
 			}
-			if !ok || !IsNumericType(meta.DataType) {
+			if !IsNumericType(meta.DataType) {
 				if isKnown {
 					metaErrors++
 					typeMismatchKeys[k] = struct{}{}
@@ -505,13 +637,14 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		return 0, err
 	}
 
-	var conn C.io_connect_t
-	if kr := C.mse_smc_open(&conn); kr != C.KERN_SUCCESS {
-		return 0, fmt.Errorf("failed to open AppleSMC (kr=0x%x)", uint32(kr))
+	dev := c.device()
+	conn, kr := dev.Open()
+	if kr != uint32(C.KERN_SUCCESS) {
+		return 0, fmt.Errorf("failed to open AppleSMC (kr=0x%x)", kr)
 	}
-	defer C.mse_smc_close(conn)
+	defer dev.Close(conn)
 
-	now := time.Now()
+	now := c.now()
 	fam := platform.Family(snap.Hardware.Family)
 	if err := c.ensureDiscovered(ctx, conn, fam, now); err != nil {
 		return 0, err
@@ -539,7 +672,7 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		if e.skipRead {
 			continue
 		}
-		raw, ok := readRawBytes(conn, e.meta)
+		raw, ok := c.readRawBytes(conn, e.meta)
 		if !ok {
 			continue
 		}
@@ -601,12 +734,12 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	return dropped, nil
 }
 
-func (c *Collector) collectFans(conn C.io_connect_t, snap *model.Snapshot, dropped *uint64) {
+func (c *Collector) collectFans(conn uint32, snap *model.Snapshot, dropped *uint64) {
 	if !c.isFanKeyUsableLocked("FNum") {
 		return
 	}
 	fnumMeta := c.fanMetas["FNum"]
-	raw, ok := readRawBytes(conn, fnumMeta)
+	raw, ok := c.readRawBytes(conn, fnumMeta)
 	if !ok {
 		return
 	}
@@ -631,7 +764,7 @@ func (c *Collector) collectFans(conn C.io_connect_t, snap *model.Snapshot, dropp
 
 	if c.isFanKeyUsableLocked("Ftst") {
 		ftstMeta := c.fanMetas["Ftst"]
-		if fraw, ok := readRawBytes(conn, ftstMeta); ok {
+		if fraw, ok := c.readRawBytes(conn, ftstMeta); ok {
 			if v, err := DecodeUint32(ftstMeta.DataType, fraw); err == nil {
 				b := v != 0
 				snap.FanForce = &b
@@ -665,7 +798,7 @@ func (c *Collector) collectFans(conn C.io_connect_t, snap *model.Snapshot, dropp
 			mKey := fmt.Sprintf(tpl, i)
 			if c.isFanKeyUsableLocked(mKey) {
 				mMeta := c.fanMetas[mKey]
-				if mraw, ok := readRawBytes(conn, mMeta); ok {
+				if mraw, ok := c.readRawBytes(conn, mMeta); ok {
 					if mv, err := DecodeUint32(mMeta.DataType, mraw); err == nil {
 						if mode, valid := decodeFanMode(mv); valid {
 							fr.Mode = mode
@@ -693,12 +826,12 @@ func decodeFanMode(v uint32) (string, bool) {
 	}
 }
 
-func (c *Collector) readFanFloat(conn C.io_connect_t, key string, dropped *uint64) (float64, bool) {
+func (c *Collector) readFanFloat(conn uint32, key string, dropped *uint64) (float64, bool) {
 	if !c.isFanKeyUsableLocked(key) {
 		return 0, false
 	}
 	meta := c.fanMetas[key]
-	raw, ok := readRawBytes(conn, meta)
+	raw, ok := c.readRawBytes(conn, meta)
 	if !ok {
 		return 0, false
 	}
