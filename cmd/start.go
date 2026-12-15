@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -43,8 +44,13 @@ func resolveStartOptions(v *viper.Viper) (resolvedStartOptions, error) {
 		return resolvedStartOptions{}, err
 	}
 	if listenAddr != "" {
-		if _, _, err := net.SplitHostPort(listenAddr); err != nil {
+		_, portStr, err := net.SplitHostPort(listenAddr)
+		if err != nil {
 			return resolvedStartOptions{}, fmt.Errorf("invalid --listen-address %q: %w", listenAddr, err)
+		}
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return resolvedStartOptions{}, fmt.Errorf("invalid port %q in --listen-address %q (must be 1..65535)", portStr, listenAddr)
 		}
 	}
 

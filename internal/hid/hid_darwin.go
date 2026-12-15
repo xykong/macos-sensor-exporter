@@ -126,7 +126,7 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 
 	n := int(raw.reading_count)
 	if n <= 0 || raw.readings == nil {
-		return 0, nil
+		return 0, fmt.Errorf("IOHID matched %d sensor services but returned 0 readable events", int(raw.service_count))
 	}
 
 	cSlice := unsafe.Slice(raw.readings, n)

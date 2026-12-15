@@ -180,7 +180,8 @@ type StorageDeviceInfo struct {
 // IOReportEnergyChannel represents a monotonic energy counter from libIOReport.
 type IOReportEnergyChannel struct {
 	Subsystem    string  `json:"subsystem"`    // e.g. "gpu", "cpu", "ane", "dram", "other"
-	Channel      string  `json:"channel"`      // normalized unique channel name
+	Channel      string  `json:"channel"`      // normalized human-readable channel name
+	ChannelID    string  `json:"channelId"`    // deterministic 8-hex source identity (restart-safe)
 	EnergyJoules float64 `json:"energyJoules"` // cumulative joules
 	PowerWatts   float64 `json:"powerWatts"`   // derived delta watts across valid interval
 	HasPower     bool    `json:"hasPower"`

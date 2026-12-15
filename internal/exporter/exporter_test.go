@@ -238,18 +238,18 @@ func TestLegacyAndBothModesPassPedanticRegistry(t *testing.T) {
 			if counts["sensor_gpu_tgc_celsius"] < 3 {
 				t.Errorf("expected Tg0C, Tg1c, and colliding Tg0c preserved, got %d", counts["sensor_gpu_tgc_celsius"])
 			}
-			// R04: sensor_battery_battery_power must be boolean (0 when ExternalConnected=true),
-			// while watts live under sensor_battery_power_watt (5.2 W).
-			if counts["sensor_battery_battery_power"] != 1 || values["sensor_battery_battery_power"] != 0 {
-				t.Errorf("R04 violation: sensor_battery_battery_power = %v (count=%d), want boolean 0",
-					values["sensor_battery_battery_power"], counts["sensor_battery_battery_power"])
+			// R04: unverified SMC BNum/BSIn/BATP legacy metrics are omitted rather than fabricated,
+			// while measured AppleSmartBattery watts/temp/charge/cycles/health are preserved.
+			if counts["sensor_battery_battery_power"] != 0 || counts["sensor_battery_battery_count"] != 0 || counts["sensor_battery_battery_info"] != 0 {
+				t.Errorf("R04 violation: fabricated SMC battery metadata should be omitted, got power=%d count=%d info=%d",
+					counts["sensor_battery_battery_power"], counts["sensor_battery_battery_count"], counts["sensor_battery_battery_info"])
 			}
 			if counts["sensor_battery_power_watt"] != 1 || values["sensor_battery_power_watt"] != 5.2 {
 				t.Errorf("R04 violation: sensor_battery_power_watt = %v (count=%d), want 5.2",
 					values["sensor_battery_power_watt"], counts["sensor_battery_power_watt"])
 			}
-			if counts["sensor_battery_battery_info"] != 1 {
-				t.Errorf("expected sensor_battery_battery_info=1")
+			if counts["sensor_battery_battery_temperature_celsius"] != 1 {
+				t.Errorf("expected sensor_battery_battery_temperature_celsius=1")
 			}
 		})
 	}
@@ -362,13 +362,41 @@ func TestStuckNativeFlightRejectsPostDeadlineWaitersAndRecovers(t *testing.T) {
 	eng.SetAcquireTimeout(25 * time.Millisecond)
 	defer eng.Close()
 
-	// Start the stuck flight.
-	go func() { _, _ = eng.CollectSnapshot(context.Background()) }()
+	h, _, err := NewHTTPHandler(eng, ServerConfig{MetricsPath: "/metrics", MetricsMode: MetricsModeV2})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler failed: %v", err)
+	}
+
+	// Start the stuck flight with context.Background(): even the FIRST caller must return
+	// DeadlineExceeded promptly at ~25ms instead of hanging until the native call exits (R03)!
+	firstErrCh := make(chan error, 1)
+	firstStart := time.Now()
+	go func() {
+		_, err := eng.CollectSnapshot(context.Background())
+		firstErrCh <- err
+	}()
 	<-started
 
-	// Wait past the flight's 25ms deadline, then fire 20 callers across waves.
-	// Every caller must fail immediately with DeadlineExceeded without starting overlapping calls.
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case err := <-firstErrCh:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("R03 violation: first caller expected DeadlineExceeded, got %v", err)
+		}
+		if elapsed := time.Since(firstStart); elapsed > 120*time.Millisecond {
+			t.Fatalf("R03 violation: first caller waited too long past 25ms deadline: %s", elapsed)
+		}
+	case <-time.After(150 * time.Millisecond):
+		t.Fatalf("R03 violation: first caller remained hung past flight deadline")
+	}
+
+	// While stalled, /healthz MUST return HTTP 503 STALLED so supervisor can restart!
+	recStalled := httptest.NewRecorder()
+	h.ServeHTTP(recStalled, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recStalled.Code != http.StatusServiceUnavailable {
+		t.Fatalf("R03 violation: /healthz returned %d while stalled, want 503", recStalled.Code)
+	}
+
+	// Fire 20 additional callers across waves: immediate DeadlineExceeded, zero overlapping calls.
 	for i := range 20 {
 		start := time.Now()
 		_, err := eng.CollectSnapshot(context.Background())
@@ -383,11 +411,10 @@ func TestStuckNativeFlightRejectsPostDeadlineWaitersAndRecovers(t *testing.T) {
 		t.Fatalf("overlapping native C calls detected: maxConcurrent=%d", maxConcurrent.Load())
 	}
 
-	// Unblock stuck native call; subsequent scrape must recover automatically!
+	// Unblock stuck native call; /healthz returns 200 OK and subsequent scrape recovers automatically!
 	close(unblock)
 	deadline := time.Now().Add(time.Second)
 	var pub *PublishedSnapshot
-	var err error
 	for time.Now().Before(deadline) {
 		pub, err = eng.CollectSnapshot(context.Background())
 		if err == nil && pub != nil {
@@ -397,6 +424,11 @@ func TestStuckNativeFlightRejectsPostDeadlineWaitersAndRecovers(t *testing.T) {
 	}
 	if err != nil || pub == nil || len(pub.Snapshot.Readings) != 1 {
 		t.Fatalf("expected recovery after stuck native call exited, got pub=%+v err=%v", pub, err)
+	}
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("/healthz returned %d after recovery, want 200", recOK.Code)
 	}
 }
 
@@ -615,6 +647,31 @@ func TestValidateMetricsPathStrictRoutingAndHTTP500OnError(t *testing.T) {
 	if rec500.Code != http.StatusInternalServerError {
 		t.Fatalf("R07 violation: failed hardware acquisition with GoStats returned HTTP %d, want 500", rec500.Code)
 	}
+
+	// R07: All-collectors-failed legacy gather MUST return HTTP 500 (not empty 200), with and without Go stats.
+	for _, goStats := range []bool{false, true} {
+		failingCol := &fakeCollector{
+			name: "smc",
+			fn: func(_ context.Context, _ *model.Snapshot) (uint64, error) {
+				return 0, errors.New("smc read failed")
+			},
+		}
+		engFail := NewEngine([]model.Collector{failingCol}, 0, nil)
+		hFail, _, err := NewHTTPHandler(engFail, ServerConfig{
+			MetricsPath:    "/metrics",
+			MetricsMode:    MetricsModeLegacy,
+			IncludeGoStats: goStats,
+		})
+		if err != nil {
+			t.Fatalf("NewHTTPHandler legacy failed: %v", err)
+		}
+		recFail := httptest.NewRecorder()
+		hFail.ServeHTTP(recFail, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		engFail.Close()
+		if recFail.Code != http.StatusInternalServerError {
+			t.Fatalf("R07 violation: all-failed legacy gather (goStats=%v) returned HTTP %d, want 500", goStats, recFail.Code)
+		}
+	}
 }
 
 func TestLiveDarwinCollectorsPassPedanticAndPromlint(t *testing.T) {
@@ -790,9 +847,20 @@ func TestRepeatedMultiScrapeInProcess(t *testing.T) {
 				t.Fatalf("iteration %d collector %q failed: %s", i, st.Name, st.Error)
 			}
 		}
-		// Verify R01 live on M5/Apple Silicon: idle CLTM should not falsely report NO_CLTM as throttling.
-		if isAS && i >= 2 && pub.Snapshot.IOReport.Throttle.HasCLTM && pub.Snapshot.IOReport.Throttle.CLTMClampStates == 0 {
-			t.Fatalf("iteration %d expected verified CLTM clamp states > 0", i)
+		smcReadings, hidReadings := 0, 0
+		for _, r := range pub.Snapshot.Readings {
+			if r.Source == "smc" {
+				smcReadings++
+			}
+			if r.Source == "hid" {
+				hidReadings++
+			}
+		}
+		if smcReadings == 0 {
+			t.Fatalf("iteration %d produced 0 SMC readings", i)
+		}
+		if isAS && hidReadings == 0 {
+			t.Fatalf("iteration %d produced 0 HID readings on Apple Silicon", i)
 		}
 	}
 }

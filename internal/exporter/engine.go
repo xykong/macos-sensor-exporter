@@ -150,11 +150,42 @@ func (e *Engine) CloseWithTimeout(timeout time.Duration) error {
 	}
 }
 
+// IsStalled reports whether an active native acquisition has exceeded its bounded
+// deadline (used by /healthz to signal supervised restart on a permanently wedged driver).
+func (e *Engine) IsStalled() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.activeFlight != nil && time.Now().After(e.activeFlight.deadline)
+}
+
+// waitForFlight blocks until f finishes, the shared flight deadline elapses,
+// the engine begins shutting down, or the caller's own context is canceled.
+func (e *Engine) waitForFlight(ctx context.Context, f *scrapeFlight) (*PublishedSnapshot, error) {
+	rem := time.Until(f.deadline)
+	if rem <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	timer := time.NewTimer(rem)
+	defer timer.Stop()
+
+	select {
+	case <-f.done:
+		return f.pub, f.err
+	case <-e.rootCtx.Done():
+		return nil, context.Canceled
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, context.DeadlineExceeded
+	}
+}
+
 // CollectSnapshot returns an immutable generation-consistent snapshot bundle.
-// Concurrent callers share one broadcast done channel (O(1) memory, zero retained waiter slices).
-// If an active native acquisition stalls past its deadline, subsequent callers fail immediately
-// with context.DeadlineExceeded without stacking waiters or starting overlapping native calls;
-// normal service resumes automatically as soon as the stalled call returns.
+// Concurrent callers share one broadcast done channel (O(1) memory, zero retained waiter slices)
+// and share the flight's absolute deadline and shutdown cancellation signal.
+// If an active native acquisition stalls past its deadline, current and subsequent callers
+// fail promptly with context.DeadlineExceeded without stacking waiters or starting overlapping
+// native calls; normal service resumes automatically once the stalled call returns.
 func (e *Engine) CollectSnapshot(ctx context.Context) (*PublishedSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -174,18 +205,11 @@ func (e *Engine) CollectSnapshot(ctx context.Context) (*PublishedSnapshot, error
 	if e.activeFlight != nil {
 		f := e.activeFlight
 		if now.After(f.deadline) {
-			// Flight exceeded its bounded acquisition deadline (e.g. blocked native C call).
-			// Refuse new waiters immediately without starting overlapping C calls.
 			e.mu.Unlock()
 			return nil, context.DeadlineExceeded
 		}
 		e.mu.Unlock()
-		select {
-		case <-f.done:
-			return f.pub, f.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+		return e.waitForFlight(ctx, f)
 	}
 
 	acqTimeout := e.acquireTimeout
@@ -202,12 +226,7 @@ func (e *Engine) CollectSnapshot(ctx context.Context) (*PublishedSnapshot, error
 
 	go e.runFlight(f, acqTimeout)
 
-	select {
-	case <-f.done:
-		return f.pub, f.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return e.waitForFlight(ctx, f)
 }
 
 func (e *Engine) runFlight(f *scrapeFlight, acqTimeout time.Duration) {

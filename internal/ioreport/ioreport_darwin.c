@@ -63,6 +63,39 @@ static uint64_t mse_fnv1a64_str(uint64_t h, const char *s) {
     return mse_fnv1a64_bytes(h, s, strlen(s) + 1);
 }
 
+/* Streams ALL UTF-8 bytes of a CFString into FNV-1a-64 before any display truncation
+ * so arbitrarily long names with identical prefixes hash distinctly. */
+static uint64_t mse_fnv1a64_cfstr(uint64_t h, CFStringRef str) {
+    if (str == NULL) {
+        return mse_fnv1a64_bytes(h, "", 1);
+    }
+    CFIndex total = CFStringGetLength(str);
+    CFIndex pos = 0;
+    UInt8 chunk[128];
+    while (pos < total) {
+        CFIndex used = 0;
+        CFIndex converted = CFStringGetBytes(
+            str,
+            CFRangeMake(pos, total - pos),
+            kCFStringEncodingUTF8,
+            '?',
+            false,
+            chunk,
+            (CFIndex)sizeof(chunk),
+            &used
+        );
+        if (converted <= 0) {
+            break;
+        }
+        if (used > 0) {
+            h = mse_fnv1a64_bytes(h, chunk, (size_t)used);
+        }
+        pos += converted;
+    }
+    uint8_t nul = 0;
+    return mse_fnv1a64_bytes(h, &nul, 1);
+}
+
 static int mse_ior_copy_cfstr(CFStringRef str, char *dst, size_t dst_size, int *out_truncated) {
     if (out_truncated != NULL) {
         *out_truncated = 0;
@@ -106,30 +139,40 @@ static int mse_str_eq_ci(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
-/* Exact known subsystem aggregate channel names (prevents near-matching detail
- * channels like "PCPU Energy" from exhausting aggregate reservation slots). */
-static int mse_ior_is_aggregate_channel(const char *ch) {
-    return mse_str_eq_ci(ch, "GPU Energy") ||
-           mse_str_eq_ci(ch, "CPU Energy") ||
-           mse_str_eq_ci(ch, "ANE Energy") ||
-           mse_str_eq_ci(ch, "DRAM Energy") ||
-           mse_str_eq_ci(ch, "Package Energy") ||
-           mse_str_eq_ci(ch, "SoC Energy") ||
-           mse_str_eq_ci(ch, "GPU0") ||
-           mse_str_eq_ci(ch, "GPU") ||
-           mse_str_eq_ci(ch, "ANE0") ||
-           mse_str_eq_ci(ch, "DRAM0") ||
-           mse_str_eq_ci(ch, "ECPU") ||
-           mse_str_eq_ci(ch, "PCPU") ||
-           mse_str_eq_ci(ch, "MCPU");
+/* Maps exact known subsystem aggregate names to per-family reservation buckets (0..12),
+ * or -1 for non-aggregate detail channels. Capping each family prevents e.g. 64 distinct
+ * CPU Energy providers from displacing GPU Energy. */
+static int mse_ior_aggregate_family(const char *ch) {
+    static const char *const families[] = {
+        "GPU Energy",
+        "CPU Energy",
+        "ANE Energy",
+        "DRAM Energy",
+        "Package Energy",
+        "SoC Energy",
+        "GPU0",
+        "GPU",
+        "ANE0",
+        "DRAM0",
+        "ECPU",
+        "PCPU",
+        "MCPU",
+    };
+    for (int i = 0; i < (int)(sizeof(families) / sizeof(families[0])); i++) {
+        if (mse_str_eq_ci(ch, families[i])) {
+            return i;
+        }
+    }
+    return -1;
 }
 
-/* Verifies whether a GPU_CLTM state name represents an active thermal clamp state.
- * Explicitly excludes OFF, NO_CLTM, NONE, IDLE, NOMINAL and unrecognized labels,
- * accepting verified clamp state labels (e.g. P1..P15, L1..L99, CLTM1..CLTM99). */
-int mse_ioreport_is_cltm_clamp_state(const char *state_name) {
+/* Classifies a GPU_CLTM state name strictly:
+ *   1 = verified thermal clamp state (P1..P31, L1..L31, CLTM1..CLTM31, CLTM_1..CLTM_31)
+ *   0 = verified non-clamp state (OFF, NO_CLTM, NONE, NOMINAL, IDLE, UNTHROTTLED)
+ *  -1 = unknown / unverified layout (causes entire CLTM sample to be suppressed). */
+int mse_ioreport_classify_cltm_state(const char *state_name) {
     if (state_name == NULL || state_name[0] == '\0') {
-        return 0;
+        return -1;
     }
     if (mse_str_eq_ci(state_name, "OFF") ||
         mse_str_eq_ci(state_name, "NO_CLTM") ||
@@ -139,41 +182,45 @@ int mse_ioreport_is_cltm_clamp_state(const char *state_name) {
         mse_str_eq_ci(state_name, "UNTHROTTLED")) {
         return 0;
     }
-    /* Match P<n> or L<n> clamp states where n >= 1 (e.g. P1..P15 on Apple Silicon). */
     if ((state_name[0] == 'P' || state_name[0] == 'p' ||
          state_name[0] == 'L' || state_name[0] == 'l') &&
         isdigit((unsigned char)state_name[1])) {
         unsigned long lvl = 0;
         for (const char *p = state_name + 1; *p != '\0'; p++) {
             if (!isdigit((unsigned char)*p)) {
-                return 0;
+                return -1;
             }
             lvl = lvl * 10 + (unsigned long)(*p - '0');
+            if (lvl > 31) {
+                return -1;
+            }
         }
-        return lvl >= 1;
+        return (lvl >= 1 && lvl <= 31) ? 1 : -1;
     }
-    /* Match CLTM<n> or CLTM_<n> where n >= 1. */
     if ((state_name[0] == 'C' || state_name[0] == 'c') &&
         (state_name[1] == 'L' || state_name[1] == 'l') &&
         (state_name[2] == 'T' || state_name[2] == 't') &&
         (state_name[3] == 'M' || state_name[3] == 'm')) {
         const char *p = state_name + 4;
-        if (*p == '_' || *p == '-') {
+        if (*p == '_') {
             p++;
         }
         if (!isdigit((unsigned char)*p)) {
-            return 0;
+            return -1;
         }
         unsigned long lvl = 0;
         for (; *p != '\0'; p++) {
             if (!isdigit((unsigned char)*p)) {
-                return 0;
+                return -1;
             }
             lvl = lvl * 10 + (unsigned long)(*p - '0');
+            if (lvl > 31) {
+                return -1;
+            }
         }
-        return lvl >= 1;
+        return (lvl >= 1 && lvl <= 31) ? 1 : -1;
     }
-    return 0;
+    return -1;
 }
 
 uint64_t mse_ioreport_channel_hash(
@@ -189,6 +236,22 @@ uint64_t mse_ioreport_channel_hash(
     h = mse_fnv1a64_str(h, subgroup);
     h = mse_fnv1a64_str(h, channel);
     h = mse_fnv1a64_str(h, unit);
+    return h;
+}
+
+static uint64_t mse_ior_cf_channel_hash(
+    uint64_t driver_id,
+    uint64_t channel_id,
+    CFStringRef subgroup,
+    CFStringRef channel,
+    CFStringRef unit
+) {
+    uint64_t h = 14695981039346656037ULL;
+    h = mse_fnv1a64_bytes(h, &driver_id, sizeof(driver_id));
+    h = mse_fnv1a64_bytes(h, &channel_id, sizeof(channel_id));
+    h = mse_fnv1a64_cfstr(h, subgroup);
+    h = mse_fnv1a64_cfstr(h, channel);
+    h = mse_fnv1a64_cfstr(h, unit);
     return h;
 }
 
@@ -337,37 +400,59 @@ static double mse_unit_to_joules(int64_t raw, const char *unit) {
     return 0.0;
 }
 
+static void mse_ior_record_overflow_unique(mse_ioreport_snapshot_t *out, mse_ioreport_budget_state_t *bstate, uint64_t id_hash) {
+    for (int i = 0; i < bstate->rejected_count; i++) {
+        if (bstate->rejected_hashes[i] == id_hash) {
+            return;
+        }
+    }
+    if (bstate->rejected_count < MSE_MAX_IOREPORT_REJECTED) {
+        bstate->rejected_hashes[bstate->rejected_count++] = id_hash;
+    }
+    out->energy_overflow++;
+}
+
 int mse_ioreport_append_energy_record(
     mse_ioreport_snapshot_t *out,
-    int *non_agg_used,
+    mse_ioreport_budget_state_t *bstate,
     uint64_t driver_id,
     uint64_t channel_id,
+    uint64_t id_hash,
     const char *subgroup,
     const char *channel,
     const char *unit,
-    int name_truncated,
     int64_t raw
 ) {
-    if (out == NULL || non_agg_used == NULL || channel == NULL || unit == NULL) {
+    if (out == NULL || bstate == NULL || channel == NULL || unit == NULL) {
         return 0;
     }
     if (strcmp(unit, "nJ") != 0 && strcmp(unit, "uJ") != 0 &&
         strcmp(unit, "mJ") != 0 && strcmp(unit, "J") != 0) {
         return 0;
     }
+    if (id_hash == 0) {
+        id_hash = mse_ioreport_channel_hash(driver_id, channel_id, subgroup, channel, unit);
+    }
 
-    uint64_t id_hash = mse_ioreport_channel_hash(driver_id, channel_id, subgroup, channel, unit);
-
-    /* Record zero observations separately without consuming positive capacity so Go can
-     * invalidate prior baselines on counter resets rather than bridging power across 0. */
+    /* Record unique zero observations without consuming positive capacity; signal overflow
+     * if >MSE_MAX_IOREPORT_RESETS unique zeros occur so Go invalidates uncertain baselines. */
     if (raw <= 0) {
-        if (raw == 0 && out->reset_count < MSE_MAX_IOREPORT_RESETS) {
-            out->reset_hashes[out->reset_count++] = id_hash;
+        if (raw == 0) {
+            for (int i = 0; i < out->reset_count; i++) {
+                if (out->reset_hashes[i] == id_hash) {
+                    return 0;
+                }
+            }
+            if (out->reset_count < MSE_MAX_IOREPORT_RESETS) {
+                out->reset_hashes[out->reset_count++] = id_hash;
+            } else {
+                out->reset_overflow = 1;
+            }
         }
         return 0;
     }
 
-    /* Deduplicate by stable source identity BEFORE consuming budget slots. */
+    /* Deduplicate retained records by stable source identity BEFORE budgeting. */
     for (int i = 0; i < out->energy_count; i++) {
         if (out->energy[i].id_hash == id_hash) {
             return 0;
@@ -375,22 +460,25 @@ int mse_ioreport_append_energy_record(
     }
 
     const int non_agg_limit = MSE_MAX_IOREPORT_ENERGY - MSE_IOREPORT_RESERVED_AGG;
-    int is_agg = mse_ior_is_aggregate_channel(channel);
+    int agg_fam = mse_ior_aggregate_family(channel);
+    int use_reserved_agg = (agg_fam >= 0 && bstate->agg_family_counts[agg_fam] < MSE_MAX_AGG_PER_FAMILY);
+
     if (out->energy_count >= MSE_MAX_IOREPORT_ENERGY ||
-        (!is_agg && *non_agg_used >= non_agg_limit)) {
-        out->energy_overflow++;
+        (!use_reserved_agg && bstate->non_agg_used >= non_agg_limit)) {
+        mse_ior_record_overflow_unique(out, bstate, id_hash);
         return 0;
     }
 
     mse_ioreport_energy_t *dst = &out->energy[out->energy_count++];
-    if (!is_agg) {
-        (*non_agg_used)++;
+    if (use_reserved_agg) {
+        bstate->agg_family_counts[agg_fam]++;
+    } else {
+        bstate->non_agg_used++;
     }
     memset(dst, 0, sizeof(*dst));
     dst->driver_id = driver_id;
     dst->channel_id = channel_id;
     dst->id_hash = id_hash;
-    dst->name_truncated = name_truncated ? 1 : 0;
     if (subgroup != NULL) {
         strncpy(dst->subgroup, subgroup, sizeof(dst->subgroup) - 1);
     }
@@ -412,42 +500,41 @@ int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out) 
         CFDictionaryRef sample = h->create_samples(h->energy_sub, h->energy_ch, NULL);
         if (sample != NULL) {
             out->energy_sample_ok = 1;
-            __block int non_agg_used = 0;
-
-            h->iterate(sample, ^int(CFDictionaryRef item) {
-                if (h->get_fmt(item) != 1) {
-                    return 0;
-                }
-                CFStringRef nm = h->get_name(item);
-                CFStringRef un = h->get_unit(item);
-                if (nm == NULL || un == NULL) {
-                    return 0;
-                }
-                char nbuf[96] = {0};
-                char ubuf[32] = {0};
-                int ntrunc = 0;
-                int utrunc = 0;
-                if (!mse_ior_copy_cfstr(nm, nbuf, sizeof(nbuf), &ntrunc) ||
-                    !mse_ior_copy_cfstr(un, ubuf, sizeof(ubuf), &utrunc)) {
-                    return 0;
-                }
-                int64_t raw = h->get_simple(item, 0);
-                char sbuf[64] = {0};
-                int strunc = 0;
-                if (h->get_subgroup != NULL) {
-                    CFStringRef sg = h->get_subgroup(item);
-                    if (sg != NULL) {
-                        mse_ior_copy_cfstr(sg, sbuf, sizeof(sbuf), &strunc);
+            mse_ioreport_budget_state_t *bstate = (mse_ioreport_budget_state_t *)calloc(1, sizeof(*bstate));
+            if (bstate != NULL) {
+                h->iterate(sample, ^int(CFDictionaryRef item) {
+                    if (h->get_fmt(item) != 1) {
+                        return 0;
                     }
-                }
-                uint64_t drv_id = h->get_driver_id ? h->get_driver_id(item) : 0;
-                uint64_t ch_id  = h->get_channel_id ? h->get_channel_id(item) : 0;
-                mse_ioreport_append_energy_record(
-                    out, &non_agg_used, drv_id, ch_id,
-                    sbuf, nbuf, ubuf, (ntrunc || strunc), raw
-                );
-                return 0;
-            });
+                    CFStringRef nm = h->get_name(item);
+                    CFStringRef un = h->get_unit(item);
+                    if (nm == NULL || un == NULL) {
+                        return 0;
+                    }
+                    char nbuf[96] = {0};
+                    char ubuf[32] = {0};
+                    if (!mse_ior_copy_cfstr(nm, nbuf, sizeof(nbuf), NULL) ||
+                        !mse_ior_copy_cfstr(un, ubuf, sizeof(ubuf), NULL)) {
+                        return 0;
+                    }
+                    int64_t raw = h->get_simple(item, 0);
+                    CFStringRef sg = h->get_subgroup ? h->get_subgroup(item) : NULL;
+                    char sbuf[64] = {0};
+                    if (sg != NULL) {
+                        mse_ior_copy_cfstr(sg, sbuf, sizeof(sbuf), NULL);
+                    }
+                    uint64_t drv_id = h->get_driver_id ? h->get_driver_id(item) : 0;
+                    uint64_t ch_id  = h->get_channel_id ? h->get_channel_id(item) : 0;
+                    /* Hash full untruncated CFStrings combined with driver/channel IDs. */
+                    uint64_t full_hash = mse_ior_cf_channel_hash(drv_id, ch_id, sg, nm, un);
+                    mse_ioreport_append_energy_record(
+                        out, bstate, drv_id, ch_id, full_hash,
+                        sbuf, nbuf, ubuf, raw
+                    );
+                    return 0;
+                });
+                free(bstate);
+            }
             CFRelease(sample);
         }
     }
@@ -481,28 +568,36 @@ int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out) 
                 } else if (fmt == 2 && strcmp(nbuf, "GPU_CLTM") == 0 &&
                            h->get_state_cnt && h->get_residency && h->get_state_name) {
                     int32_t cnt = h->get_state_cnt(item);
-                    if (cnt > 0 && cnt <= 256) {
+                    if (cnt > 0 && cnt <= 64) {
                         uint64_t ticks = 0;
                         uint64_t layout_hash = 14695981039346656037ULL;
                         layout_hash = mse_fnv1a64_bytes(layout_hash, &cnt, sizeof(cnt));
                         int clamp_states = 0;
                         int invalid = 0;
 
+                        /* Every state must be non-truncated, recognized (either verified clamp or
+                         * known non-clamp), and carry non-negative residency; otherwise suppress CLTM. */
                         for (int32_t i = 0; i < cnt; i++) {
                             CFStringRef st_nm = h->get_state_name(item, i);
                             char st_buf[64] = {0};
-                            if (st_nm == NULL || !mse_ior_copy_cfstr(st_nm, st_buf, sizeof(st_buf), NULL)) {
+                            int st_trunc = 0;
+                            if (st_nm == NULL || !mse_ior_copy_cfstr(st_nm, st_buf, sizeof(st_buf), &st_trunc) || st_trunc) {
+                                invalid = 1;
+                                break;
+                            }
+                            int cls = mse_ioreport_classify_cltm_state(st_buf);
+                            if (cls < 0) {
+                                invalid = 1;
+                                break;
+                            }
+                            int64_t res = h->get_residency(item, i);
+                            if (res < 0) {
                                 invalid = 1;
                                 break;
                             }
                             layout_hash = mse_fnv1a64_str(layout_hash, st_buf);
-                            if (mse_ioreport_is_cltm_clamp_state(st_buf)) {
+                            if (cls == 1) {
                                 clamp_states++;
-                                int64_t res = h->get_residency(item, i);
-                                if (res < 0) {
-                                    invalid = 1;
-                                    break;
-                                }
                                 ticks += (uint64_t)res;
                             }
                         }
@@ -522,8 +617,6 @@ int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out) 
         }
     }
 
-    /* Succeed if at least one subscribed group produced a sample; Go handles per-group
-     * retry/recovery independently so a failed sibling never discards valid telemetry. */
     if (!out->energy_sample_ok && !out->gpu_sample_ok) {
         return -1;
     }

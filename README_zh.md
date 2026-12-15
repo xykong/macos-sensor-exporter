@@ -40,7 +40,7 @@
 - **优先级**：命令行参数 > `MACOS_SENSOR_*` 环境变量 > YAML 配置文件（`--config`） > 默认值（含 `--verbose` 与 `--log-format`）。
 - **环境变量变更**：v2 统一使用 `MACOS_SENSOR_` 前缀并将连字符映射为下划线（例如 `MACOS_SENSOR_LISTEN_ADDRESS`、`MACOS_SENSOR_METRICS_MODE`、`MACOS_SENSOR_CACHE_TTL`、`MACOS_SENSOR_PATTERN`），替代 v1 的无前缀变量。
 - **配置严格校验与快速失败**：不可读的显式 `--config` 文件以及错误类型字段（如非字符串 `listen-address`、非法端口、非法 `cache-ttl` 或布尔值）直接报错退出，绝不静默回退到通配监听地址或零值。
-- **Legacy 过渡模式（`--metrics-mode=legacy|both`）**：尽力兼容 v1.1.1 已验证指标契约，包括供电轨、1-based 风扇转速（`sensor_fan_*_rpm{index="1"}`）、布尔值 `sensor_battery_battery_power`（`0`/`1`，与 v1 `BATP` 语义一致）、电池功率 `sensor_battery_power_watt` 及常用别名（`Airflow Left/Right`、`Battery 1..3`、`Battery Rail`），并统一每族 `HELP`。台式机虚假电池 0 值、`F%dSf` 标志位与跨架构异常传感器（Intel `59,701 °C`、Apple Silicon `4 °C`）已有意剔除；Apple Silicon `Tp*`/`Te*` 温度采用保留键名的中性命名。
+- **Legacy 过渡模式（`--metrics-mode=legacy|both`）**：尽力兼容 v1.1.1 已验证指标契约，包括供电轨、1-based 风扇转速（`sensor_fan_*_rpm{index="1"}`）、实测笔记本电池指标（`sensor_battery_power_watt`、`sensor_battery_battery_temperature_celsius`、`sensor_battery_battery_charge`、`sensor_battery_battery_cycles`、`sensor_battery_battery_health`）及常用别名（`Airflow Left/Right`、`Battery`/`Battery 1`/`Battery 2`、`Battery Rail`），并统一每族 `HELP`。未验证的 SMC `BNum`/`BSIn`/`BATP` 标志位、台式机虚假电池 0 值、`F%dSf` 标志位与跨架构异常传感器（Intel `59,701 °C`、Apple Silicon `4 °C`）已有意省略；Apple Silicon `Tp*`/`Te*` 温度采用保留键名的中性命名。
 
 ## 使用方式
 

@@ -37,14 +37,13 @@ type channelBaseline struct {
 }
 
 type rawEnergySample struct {
-	driverID      uint64
-	channelID     uint64
-	idHash        uint64
-	nameTruncated bool
-	subgroup      string
-	channel       string
-	unit          string
-	joules        float64
+	driverID  uint64
+	channelID uint64
+	idHash    uint64
+	subgroup  string
+	channel   string
+	unit      string
+	joules    float64
 }
 
 type rawThrottleSample struct {
@@ -59,15 +58,10 @@ type rawThrottleSample struct {
 	cltmThrottledTicks uint64
 }
 
-type labelPair struct {
-	subsystem string
-	normName  string
-}
-
 // Collector is an opt-in collector backed by dynamically loaded libIOReport.dylib.
-// It tracks per-channel baselines by stable source ID, invalidates baselines on
-// zero resets, retries partial/missing group subscriptions independently, verifies
-// GPU_CLTM state names (excluding OFF/NO_CLTM), and guards Close() deterministically.
+// It uses deterministic per-channel source identities from first publication (restart-safe),
+// invalidates baselines on zero resets or reset overflow, retries missing groups strictly
+// on actual failed attempts (no retry starvation), and verifies GPU_CLTM state names.
 type Collector struct {
 	mu               sync.Mutex
 	closed           bool
@@ -81,8 +75,6 @@ type Collector struct {
 	gpuConsecFails    int
 
 	baselines      map[uint64]channelBaseline
-	pairOwners     map[labelPair]uint64 // first observed idHash for (subsystem, normName)
-	collidingPairs map[labelPair]struct{}
 	hasPrevCLTM    bool
 	prevCLTMLayout uint64
 	prevCLTMTicks  uint64
@@ -90,9 +82,7 @@ type Collector struct {
 
 func NewCollector() *Collector {
 	return &Collector{
-		baselines:      make(map[uint64]channelBaseline),
-		pairOwners:     make(map[labelPair]uint64),
-		collidingPairs: make(map[labelPair]struct{}),
+		baselines: make(map[uint64]channelBaseline),
 	}
 }
 
@@ -121,6 +111,29 @@ func (c *Collector) resetHandleLocked() {
 	c.gpuConsecFails = 0
 }
 
+// updateMissingRetryScheduleLocked advances backoff ONLY when an actual initialization
+// attempt occurred (preventing frequent scrapes from pushing nextMissingTryAt forward forever).
+func (c *Collector) updateMissingRetryScheduleLocked(now time.Time, missingGroup bool, attemptedInit bool) {
+	if !missingGroup {
+		c.missingBackoff = 0
+		c.nextMissingTryAt = time.Time{}
+		return
+	}
+	if !attemptedInit && !c.nextMissingTryAt.IsZero() {
+		// No attempt was made on this scrape; keep the existing due deadline intact!
+		return
+	}
+	if c.missingBackoff == 0 {
+		c.missingBackoff = ioreportInitialBackoff
+	} else {
+		c.missingBackoff *= 2
+		if c.missingBackoff > ioreportMaxBackoff {
+			c.missingBackoff = ioreportMaxBackoff
+		}
+	}
+	c.nextMissingTryAt = now.Add(c.missingBackoff)
+}
+
 func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -132,6 +145,7 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		return 0, err
 	}
 
+	attemptedMissingInit := false
 	if c.handle == nil {
 		nowCheck := time.Now()
 		if !c.nextRetryAt.IsZero() && nowCheck.Before(c.nextRetryAt) {
@@ -155,34 +169,22 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		c.nextRetryAt = time.Time{}
 		c.missingBackoff = 0
 		c.nextMissingTryAt = time.Time{}
+		attemptedMissingInit = true
 		clear(c.baselines)
 		c.hasPrevCLTM = false
 	} else if !c.nextMissingTryAt.IsZero() && !time.Now().Before(c.nextMissingTryAt) {
-		// Retry initializing any previously missing sibling group (e.g. Energy Model or GPU Stats).
 		C.mse_ioreport_try_init_missing(c.handle)
+		attemptedMissingInit = true
 	}
 
-	// Capture sample timestamp AFTER open/subscription setup so initial dlopen latency
+	// Capture sample timestamp AFTER open/subscription setup so dlopen latency
 	// never biases the first derived power interval.
 	raw := new(C.mse_ioreport_snapshot_t)
 	rc := C.mse_ioreport_sample(c.handle, raw)
 	sampleTime := time.Now()
 
-	// Schedule bounded retry if either group is still unsubscribed (partial open recovery).
-	if raw.energy_subscribed == 0 || raw.gpu_subscribed == 0 {
-		if c.missingBackoff == 0 {
-			c.missingBackoff = ioreportInitialBackoff
-		} else {
-			c.missingBackoff *= 2
-			if c.missingBackoff > ioreportMaxBackoff {
-				c.missingBackoff = ioreportMaxBackoff
-			}
-		}
-		c.nextMissingTryAt = sampleTime.Add(c.missingBackoff)
-	} else {
-		c.missingBackoff = 0
-		c.nextMissingTryAt = time.Time{}
-	}
+	missingGroup := raw.energy_subscribed == 0 || raw.gpu_subscribed == 0
+	c.updateMissingRetryScheduleLocked(sampleTime, missingGroup, attemptedMissingInit)
 
 	if rc != 0 {
 		c.energyConsecFails++
@@ -195,26 +197,28 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		return 0, fmt.Errorf("libIOReport sample failed")
 	}
 
-	// Track per-group failures independently so a broken sibling recovers without discarding valid data.
-	if raw.energy_subscribed != 0 && raw.energy_sample_ok == 0 {
+	// Require usable observations (not just an empty non-NULL dict) before resetting group failures.
+	energyUsable := raw.energy_sample_ok != 0 && (raw.energy_count > 0 || raw.reset_count > 0 || raw.reset_overflow != 0)
+	if raw.energy_subscribed != 0 && !energyUsable {
 		c.energyConsecFails++
 		if c.energyConsecFails >= 2 {
 			C.mse_ioreport_reopen_energy(c.handle)
 			clear(c.baselines)
 			c.energyConsecFails = 0
 		}
-	} else if raw.energy_sample_ok != 0 {
+	} else if energyUsable {
 		c.energyConsecFails = 0
 	}
 
-	if raw.gpu_subscribed != 0 && raw.gpu_sample_ok == 0 {
+	gpuUsable := raw.gpu_sample_ok != 0 && (raw.has_uv_warn_instances != 0 || raw.has_uv_warn_active != 0 || raw.has_cltm != 0)
+	if raw.gpu_subscribed != 0 && !gpuUsable {
 		c.gpuConsecFails++
 		c.hasPrevCLTM = false
 		if c.gpuConsecFails >= 2 {
 			C.mse_ioreport_reopen_gpu(c.handle)
 			c.gpuConsecFails = 0
 		}
-	} else if raw.gpu_sample_ok != 0 {
+	} else if gpuUsable {
 		c.gpuConsecFails = 0
 	}
 
@@ -225,14 +229,13 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		for i := range n {
 			e := raw.energy[i]
 			samples = append(samples, rawEnergySample{
-				driverID:      uint64(e.driver_id),
-				channelID:     uint64(e.channel_id),
-				idHash:        uint64(e.id_hash),
-				nameTruncated: e.name_truncated != 0,
-				subgroup:      C.GoString(&e.subgroup[0]),
-				channel:       C.GoString(&e.channel[0]),
-				unit:          C.GoString(&e.unit[0]),
-				joules:        float64(e.value_joules),
+				driverID:  uint64(e.driver_id),
+				channelID: uint64(e.channel_id),
+				idHash:    uint64(e.id_hash),
+				subgroup:  C.GoString(&e.subgroup[0]),
+				channel:   C.GoString(&e.channel[0]),
+				unit:      C.GoString(&e.unit[0]),
+				joules:    float64(e.value_joules),
 			})
 		}
 	}
@@ -261,23 +264,28 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		}
 	}
 
-	snap.IOReport = c.processSampleLocked(sampleTime, samples, resetHashes, th, uint64(raw.energy_overflow))
+	snap.IOReport = c.processSampleLocked(sampleTime, samples, resetHashes, raw.reset_overflow != 0, th, uint64(raw.energy_overflow))
 	return 0, nil
 }
 
-// processSampleLocked updates per-channel baselines, invalidates zero-reset baselines,
-// expires stale channels, computes interval power and verified-clamp CLTM activity,
-// and maintains stable collision disambiguation across alternating scrapes.
+// processSampleLocked updates per-channel baselines, invalidates zero-reset or reset-overflow
+// baselines, expires stale channels, computes interval power and verified-clamp CLTM activity,
+// and emits deterministic restart-safe ChannelIDs from first publication.
 func (c *Collector) processSampleLocked(
 	now time.Time,
 	samples []rawEnergySample,
 	resetHashes []uint64,
+	resetOverflow bool,
 	th rawThrottleSample,
 	overflowCount uint64,
 ) model.IOReportData {
-	// Invalidate baselines for channels observed at 0 so resets never bridge power across 0.
-	for _, h := range resetHashes {
-		delete(c.baselines, h)
+	if resetOverflow {
+		// Too many unique zero resets to track individually: invalidate all uncertain baselines.
+		clear(c.baselines)
+	} else {
+		for _, h := range resetHashes {
+			delete(c.baselines, h)
+		}
 	}
 
 	// Expire stale per-channel baselines so disappeared channels do not leak memory.
@@ -307,19 +315,17 @@ func (c *Collector) processSampleLocked(
 		c.prevCLTMTicks = th.cltmThrottledTicks
 		c.hasPrevCLTM = true
 	} else {
-		// Rebaseline across missing CLTM gaps so stale ticks never span an incomplete interval.
 		c.hasPrevCLTM = false
 		c.prevCLTMLayout = 0
 		c.prevCLTMTicks = 0
 	}
 
 	type prepared struct {
-		idHash        uint64
-		nameTruncated bool
-		subsystem     string
-		normName      string
-		unit          string
-		joules        float64
+		idHash    uint64
+		subsystem string
+		normName  string
+		unit      string
+		joules    float64
 	}
 
 	seenHash := make(map[uint64]struct{}, len(samples))
@@ -342,23 +348,12 @@ func (c *Collector) processSampleLocked(
 		}
 		seenHash[idHash] = struct{}{}
 
-		subsys := inferSubsystem(normName)
-		pair := labelPair{subsystem: subsys, normName: normName}
-		if owner, exists := c.pairOwners[pair]; exists && owner != idHash {
-			// Permanently remember this (subsystem, normName) collides across distinct providers
-			// so alternating presence never reassigns a bare label to a different physical source.
-			c.collidingPairs[pair] = struct{}{}
-		} else if !exists {
-			c.pairOwners[pair] = idHash
-		}
-
 		prep = append(prep, prepared{
-			idHash:        idHash,
-			nameTruncated: s.nameTruncated,
-			subsystem:     subsys,
-			normName:      normName,
-			unit:          s.unit,
-			joules:        s.joules,
+			idHash:    idHash,
+			subsystem: inferSubsystem(normName),
+			normName:  normName,
+			unit:      s.unit,
+			joules:    s.joules,
 		})
 	}
 
@@ -373,12 +368,6 @@ func (c *Collector) processSampleLocked(
 	}
 
 	for _, p := range prep {
-		pair := labelPair{subsystem: p.subsystem, normName: p.normName}
-		chLabel := p.normName
-		if _, collides := c.collidingPairs[pair]; collides || p.nameTruncated {
-			chLabel = fmt.Sprintf("%s_%08x", p.normName, uint32(p.idHash))
-		}
-
 		prev, hasPrev := c.baselines[p.idHash]
 		c.baselines[p.idHash] = channelBaseline{
 			ts:     now,
@@ -398,7 +387,8 @@ func (c *Collector) processSampleLocked(
 
 		data.Energy = append(data.Energy, model.IOReportEnergyChannel{
 			Subsystem:    p.subsystem,
-			Channel:      chLabel,
+			Channel:      p.normName,
+			ChannelID:    fmt.Sprintf("%08x", uint32(p.idHash)),
 			EnergyJoules: p.joules,
 			PowerWatts:   watts,
 			HasPower:     hasPower,
@@ -419,10 +409,10 @@ func channelHashGo(driverID, channelID uint64, subgroup, channel, unit string) u
 	return uint64(C.mse_ioreport_channel_hash(C.uint64_t(driverID), C.uint64_t(channelID), csg, cch, cun))
 }
 
-func isCLTMClampState(name string) bool {
+func classifyCLTMState(name string) int {
 	cs := C.CString(name)
 	defer C.free(unsafe.Pointer(cs))
-	return C.mse_ioreport_is_cltm_clamp_state(cs) != 0
+	return int(C.mse_ioreport_classify_cltm_state(cs))
 }
 
 func normalizeChannel(s string) string {
@@ -466,17 +456,17 @@ type rawBudgetItem struct {
 	raw       int64
 }
 
-func replayCBudget(items []rawBudgetItem) (channels []string, resetHashes []uint64, overflow uint64) {
+func replayCBudget(items []rawBudgetItem) (channels []string, resetHashes []uint64, resetOverflow bool, overflow uint64) {
 	snap := new(C.mse_ioreport_snapshot_t)
-	var nonAgg C.int
+	bstate := new(C.mse_ioreport_budget_state_t)
 	for _, it := range items {
 		csg := C.CString(it.subgroup)
 		cch := C.CString(it.channel)
 		cun := C.CString(it.unit)
 		C.mse_ioreport_append_energy_record(
-			snap, &nonAgg,
-			C.uint64_t(it.driverID), C.uint64_t(it.channelID),
-			csg, cch, cun, 0, C.int64_t(it.raw),
+			snap, bstate,
+			C.uint64_t(it.driverID), C.uint64_t(it.channelID), 0,
+			csg, cch, cun, C.int64_t(it.raw),
 		)
 		C.free(unsafe.Pointer(csg))
 		C.free(unsafe.Pointer(cch))
@@ -488,5 +478,5 @@ func replayCBudget(items []rawBudgetItem) (channels []string, resetHashes []uint
 	for i := range int(snap.reset_count) {
 		resetHashes = append(resetHashes, uint64(snap.reset_hashes[i]))
 	}
-	return channels, resetHashes, uint64(snap.energy_overflow)
+	return channels, resetHashes, snap.reset_overflow != 0, uint64(snap.energy_overflow)
 }

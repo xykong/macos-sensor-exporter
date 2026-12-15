@@ -67,9 +67,20 @@ for i in $(seq 1 40); do
     echo "FAILED: missing macos_sensor_exporter_self_mach_ports in scrape#$i" >&2
     exit 1
   fi
-  if ! grep -Fq 'macos_sensor_exporter_collector_success{collector="smc"} 1' "$OUT"; then
-    echo "FAILED: smc collector did not succeed in scrape#$i" >&2
+  if ! grep -Fq 'macos_sensor_exporter_collector_success{collector="smc"} 1' "$OUT" || \
+     ! grep -Eq '^macos_sensor_temperature_celsius\{.*source="smc"' "$OUT" || \
+     ! grep -Fq 'macos_sensor_exporter_collector_success{collector="gpu"} 1' "$OUT" || \
+     ! grep -Fq 'macos_sensor_exporter_collector_success{collector="storage"} 1' "$OUT" || \
+     ! grep -Fq 'macos_sensor_exporter_collector_success{collector="thermal"} 1' "$OUT"; then
+    echo "FAILED: required core hardware collector or SMC series missing in scrape#$i" >&2
     exit 1
+  fi
+  if [ "$ARCH" = "arm64" ]; then
+    if ! grep -Fq 'macos_sensor_exporter_collector_success{collector="hid"} 1' "$OUT" || \
+       ! grep -Eq '^macos_sensor_temperature_celsius\{.*source="hid"' "$OUT"; then
+      echo "FAILED: required Apple Silicon HID series missing in scrape#$i" >&2
+      exit 1
+    fi
   fi
   if [ "$i" -eq 1 ]; then
     echo "  scrape#1  time=${T}s self_mach_ports=$MP"
@@ -112,11 +123,15 @@ if [ "$CURL_FAILS" -ne 0 ]; then
   exit 1
 fi
 
-# Verify every concurrent response body contains healthy hardware telemetry.
+# Verify every concurrent response body contains required source-specific hardware telemetry.
 for i in $(seq 1 8); do
   if ! grep -Fq 'macos_sensor_exporter_collector_success{collector="smc"} 1' "$TMP_DIR/conc_$i.prom" || \
-     ! grep -Eq '^macos_sensor_temperature_celsius\{' "$TMP_DIR/conc_$i.prom"; then
-    echo "FAILED: concurrent response #$i missing expected SMC telemetry!" >&2
+     ! grep -Eq '^macos_sensor_temperature_celsius\{.*source="smc"' "$TMP_DIR/conc_$i.prom"; then
+    echo "FAILED: concurrent response #$i missing expected SMC source telemetry!" >&2
+    exit 1
+  fi
+  if [ "$ARCH" = "arm64" ] && ! grep -Eq '^macos_sensor_temperature_celsius\{.*source="hid"' "$TMP_DIR/conc_$i.prom"; then
+    echo "FAILED: concurrent response #$i missing expected Apple Silicon HID source telemetry!" >&2
     exit 1
   fi
 done

@@ -344,12 +344,12 @@ func NewV2Collector(engine *Engine, build BuildInfo) *V2Collector {
 		descIOREnergyJoules: prometheus.NewDesc(
 			"macos_ioreport_energy_joules_total",
 			"Cumulative positive energy reported by libIOReport Energy Model in joules.",
-			[]string{"subsystem", "channel"}, nil,
+			[]string{"subsystem", "channel", "channel_id"}, nil,
 		),
 		descIORPowerWatts: prometheus.NewDesc(
 			"macos_ioreport_power_watts",
 			"Derived average power between consecutive scrapes from libIOReport Energy Model in watts.",
-			[]string{"subsystem", "channel"}, nil,
+			[]string{"subsystem", "channel", "channel_id"}, nil,
 		),
 		descIOROverflow: prometheus.NewDesc(
 			"macos_ioreport_energy_overflow_channels",
@@ -728,10 +728,14 @@ func (c *V2Collector) emitV2(ch chan<- prometheus.Metric, pub *PublishedSnapshot
 	if snap.IOReport.Available {
 		emit("ior_ovf", c.descIOROverflow, prometheus.GaugeValue, float64(snap.IOReport.OverflowCount))
 		for _, chData := range snap.IOReport.Energy {
-			dk := chData.Subsystem + "|" + chData.Channel
-			emit("ior_e_"+dk, c.descIOREnergyJoules, prometheus.CounterValue, chData.EnergyJoules, chData.Subsystem, chData.Channel)
+			cid := chData.ChannelID
+			if cid == "" {
+				cid = chData.Channel
+			}
+			dk := chData.Subsystem + "|" + chData.Channel + "|" + cid
+			emit("ior_e_"+dk, c.descIOREnergyJoules, prometheus.CounterValue, chData.EnergyJoules, chData.Subsystem, chData.Channel, cid)
 			if chData.HasPower {
-				emit("ior_p_"+dk, c.descIORPowerWatts, prometheus.GaugeValue, chData.PowerWatts, chData.Subsystem, chData.Channel)
+				emit("ior_p_"+dk, c.descIORPowerWatts, prometheus.GaugeValue, chData.PowerWatts, chData.Subsystem, chData.Channel, cid)
 			}
 		}
 		th := snap.IOReport.Throttle

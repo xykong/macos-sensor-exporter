@@ -107,17 +107,21 @@ func readRawBytes(conn C.io_connect_t, meta KeyMeta) ([]byte, bool) {
 }
 
 func (c *Collector) shouldRunDiscoveryLocked(now time.Time) bool {
+	if !c.nextRediscoverAt.IsZero() && now.Before(c.nextRediscoverAt) {
+		// Honor scheduled backoff even when inventory is empty (prevents hammering #KEY on every scrape).
+		return false
+	}
 	if len(c.entries) == 0 && len(c.fanMetas) == 0 {
 		return true
 	}
 	if c.nextRediscoverAt.IsZero() {
 		return !c.discoveryComplete
 	}
-	return !now.Before(c.nextRediscoverAt)
+	return true
 }
 
 // applyDiscoveryResultLocked merges a discovery scan into Collector state while
-// preserving the richest last-good inventory against degraded partial scans.
+// preserving known keys by identity against incomplete or truncated partial scans.
 func (c *Collector) applyDiscoveryResultLocked(
 	newEntries []discoveredEntry,
 	newFans map[string]KeyMeta,
@@ -126,7 +130,8 @@ func (c *Collector) applyDiscoveryResultLocked(
 	metaErrors int,
 	now time.Time,
 ) error {
-	complete := indexErrors == 0 && metaErrors == 0 && len(newEntries) > 0
+	// A truncated scan or any index/metadata transport error is NEVER marked complete.
+	complete := !truncated && indexErrors == 0 && metaErrors == 0 && len(newEntries) > 0
 
 	if len(newEntries) == 0 && len(newFans) == 0 {
 		c.discoveryComplete = false
@@ -137,17 +142,31 @@ func (c *Collector) applyDiscoveryResultLocked(
 		return nil
 	}
 
-	sort.Slice(newEntries, func(i, j int) bool {
-		return newEntries[i].meta.Key < newEntries[j].meta.Key
-	})
-
-	// Never let an incomplete partial scan shrink a better last-good inventory.
-	if complete || len(newEntries) >= len(c.entries) {
-		c.entries = newEntries
-	}
 	if complete {
+		sort.Slice(newEntries, func(i, j int) bool {
+			return newEntries[i].meta.Key < newEntries[j].meta.Key
+		})
+		c.entries = newEntries
 		c.fanMetas = newFans
 	} else {
+		// Union-merge by key identity so an incomplete/truncated scan never replaces or drops
+		// previously verified keys (e.g. Tp02) with a different partial subset (e.g. Tp03).
+		byKey := make(map[string]discoveredEntry, len(c.entries)+len(newEntries))
+		for _, e := range c.entries {
+			byKey[e.meta.Key] = e
+		}
+		for _, e := range newEntries {
+			byKey[e.meta.Key] = e
+		}
+		merged := make([]discoveredEntry, 0, len(byKey))
+		for _, e := range byKey {
+			merged = append(merged, e)
+		}
+		sort.Slice(merged, func(i, j int) bool {
+			return merged[i].meta.Key < merged[j].meta.Key
+		})
+		c.entries = merged
+
 		if c.fanMetas == nil {
 			c.fanMetas = make(map[string]KeyMeta, len(newFans))
 		}

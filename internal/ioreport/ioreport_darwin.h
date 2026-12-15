@@ -10,12 +10,13 @@ extern "C" {
 #define MSE_MAX_IOREPORT_ENERGY      512
 #define MSE_IOREPORT_RESERVED_AGG    64
 #define MSE_MAX_IOREPORT_RESETS      512
+#define MSE_MAX_IOREPORT_REJECTED    512
+#define MSE_MAX_AGG_PER_FAMILY       4
 
 typedef struct {
     uint64_t driver_id;
     uint64_t channel_id;
     uint64_t id_hash;
-    int      name_truncated;
     char     subgroup[64];
     char     channel[96];
     char     unit[32];
@@ -31,6 +32,7 @@ typedef struct {
     mse_ioreport_energy_t energy[MSE_MAX_IOREPORT_ENERGY];
 
     int                   reset_count;
+    int                   reset_overflow;
     uint64_t              reset_hashes[MSE_MAX_IOREPORT_RESETS];
 
     int      gpu_subscribed;
@@ -46,6 +48,13 @@ typedef struct {
     uint64_t cltm_throttled_ticks;
 } mse_ioreport_snapshot_t;
 
+typedef struct {
+    int      non_agg_used;
+    int      rejected_count;
+    uint64_t rejected_hashes[MSE_MAX_IOREPORT_REJECTED];
+    int      agg_family_counts[16];
+} mse_ioreport_budget_state_t;
+
 typedef struct mse_ioreport_handle mse_ioreport_handle_t;
 
 mse_ioreport_handle_t *mse_ioreport_open(void);
@@ -55,8 +64,9 @@ void mse_ioreport_reopen_energy(mse_ioreport_handle_t *h);
 void mse_ioreport_reopen_gpu(mse_ioreport_handle_t *h);
 int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out);
 
-/* Deterministic helpers exposed for unit testing C-layer CLTM and energy budget rules. */
-int mse_ioreport_is_cltm_clamp_state(const char *state_name);
+/* Deterministic helpers exposed for unit testing C-layer CLTM and energy budget rules.
+ * mse_ioreport_classify_cltm_state returns: 1 = verified clamp, 0 = known non-clamp, -1 = unknown. */
+int mse_ioreport_classify_cltm_state(const char *state_name);
 uint64_t mse_ioreport_channel_hash(
     uint64_t driver_id,
     uint64_t channel_id,
@@ -66,13 +76,13 @@ uint64_t mse_ioreport_channel_hash(
 );
 int mse_ioreport_append_energy_record(
     mse_ioreport_snapshot_t *out,
-    int *non_agg_used,
+    mse_ioreport_budget_state_t *bstate,
     uint64_t driver_id,
     uint64_t channel_id,
+    uint64_t id_hash,
     const char *subgroup,
     const char *channel,
     const char *unit,
-    int name_truncated,
     int64_t raw
 );
 

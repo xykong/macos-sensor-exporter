@@ -2,6 +2,7 @@ package exporter
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -31,6 +32,8 @@ func NewLegacyCollector(engine *Engine) *LegacyCollector {
 func (c *LegacyCollector) Describe(_ chan<- *prometheus.Desc) {}
 
 // Collect retrieves the shared generation snapshot and emits canonicalized legacy metrics.
+// Because legacy mode has no collector-health gauges, an all-collectors-failed snapshot
+// reports an explicit scrape error (HTTP 500 under HTTPErrorOnError) instead of an empty 200.
 func (c *LegacyCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -40,6 +43,20 @@ func (c *LegacyCollector) Collect(ch chan<- prometheus.Metric) {
 		desc := prometheus.NewDesc("sensor_legacy_scrape_error", "Legacy scrape error.", nil, nil)
 		ch <- prometheus.NewInvalidMetric(desc, err)
 		return
+	}
+	if len(pub.Snapshot.Collectors) > 0 {
+		anyOK := false
+		for _, st := range pub.Snapshot.Collectors {
+			if st.Success {
+				anyOK = true
+				break
+			}
+		}
+		if !anyOK {
+			desc := prometheus.NewDesc("sensor_legacy_scrape_error", "Legacy scrape error.", nil, nil)
+			ch <- prometheus.NewInvalidMetric(desc, fmt.Errorf("all %d hardware collectors failed", len(pub.Snapshot.Collectors)))
+			return
+		}
 	}
 	emitLegacy(ch, pub.Snapshot)
 }
@@ -135,16 +152,10 @@ func emitLegacy(ch chan<- prometheus.Metric, snap *model.Snapshot) {
 		}
 	}
 
-	// Battery: emit v1.1.1-compatible legacy metrics when a real battery is present.
-	// Note: v1.1.1's sensor_battery_battery_power was a boolean (BATP: 1=on battery, 0=AC),
-	// NOT watts; preserve boolean semantics there and emit watts under sensor_battery_power_watt.
+	// Battery: emit only directly measured AppleSmartBattery metrics when a real battery
+	// is present. Unverified v1 SMC BNum/BSIn/BATP bitfields are omitted rather than fabricated.
 	if snap.Battery.Present {
 		b := snap.Battery
-		emitOne("sensor_battery_battery_count", "Battery Battery Count", "", "", 1)
-		emitOne("sensor_battery_battery_info", "Battery Battery Info", "", "", 1)
-		if b.HasExternalConnected {
-			emitOne("sensor_battery_battery_power", "Battery Battery Power", "", "", boolToFloat(!b.ExternalConnected))
-		}
 		if b.HasPower {
 			emitOne("sensor_battery_power_watt", "Battery Power", "", "", b.PowerWatts)
 		}

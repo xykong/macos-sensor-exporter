@@ -233,7 +233,8 @@ kern_return_t mse_smc_read_key_at_index(io_connect_t conn, uint32_t index, char 
         return kr;
     }
     if (out_p.result != 0) {
-        return kIOReturnNotFound;
+        /* 0x84 is AppleSMC kSMCKeyNotFound; distinguish from transport/busy error codes. */
+        return out_p.result == 0x84 ? kIOReturnNotFound : kIOReturnError;
     }
     mse_unpack_fourcc(out_p.key, out_key);
     return KERN_SUCCESS;

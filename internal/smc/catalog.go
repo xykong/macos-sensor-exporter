@@ -43,9 +43,9 @@ var wellKnownCommonKeys = map[string]KeySpec{
 var wellKnownAppleSiliconTempKeys = map[string]KeySpec{
 	"TaLP": {Key: "TaLP", Category: model.CategoryTemperature, Group: "ambient", Sensor: "ambient_talp", Unit: model.UnitCelsius, LegacyID: "Airflow Left"},
 	"TaRF": {Key: "TaRF", Category: model.CategoryTemperature, Group: "ambient", Sensor: "ambient_tarf", Unit: model.UnitCelsius, LegacyID: "Airflow Right"},
-	"TB0T": {Key: "TB0T", Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_tb0t", Unit: model.UnitCelsius, LegacyID: "Battery 1"},
-	"TB1T": {Key: "TB1T", Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_tb1t", Unit: model.UnitCelsius, LegacyID: "Battery 2"},
-	"TB2T": {Key: "TB2T", Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_tb2t", Unit: model.UnitCelsius, LegacyID: "Battery 3"},
+	"TB0T": {Key: "TB0T", Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_tb0t", Unit: model.UnitCelsius, LegacyID: "Battery"},
+	"TB1T": {Key: "TB1T", Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_tb1t", Unit: model.UnitCelsius, LegacyID: "Battery 1"},
+	"TB2T": {Key: "TB2T", Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_tb2t", Unit: model.UnitCelsius, LegacyID: "Battery 2"},
 	"TH0x": {Key: "TH0x", Category: model.CategoryTemperature, Group: "nand", Sensor: "nand_th0x", Unit: model.UnitCelsius, LegacyID: "NAND"},
 	"TW0P": {Key: "TW0P", Category: model.CategoryTemperature, Group: "wireless", Sensor: "wireless_tw0p", Unit: model.UnitCelsius, LegacyID: "Airport"},
 }

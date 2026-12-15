@@ -98,13 +98,23 @@ func TestInvalidYAMLFieldTypesFailFast(t *testing.T) {
 		yaml string
 	}{
 		{"listen_address_list", "listen-address:\n  - 127.0.0.1:9101\n"},
+		{"listen_address_null", "listen-address: null\n"},
+		{"listen_address_empty_scalar", "listen-address:\n"},
 		{"listen_address_bad_syntax", "listen-address: not-a-host-port\n"},
+		{"listen_address_empty_port", "listen-address: \"127.0.0.1:\"\n"},
+		{"listen_address_zero_port", "listen-address: \":0\"\n"},
+		{"listen_address_high_port", "listen-address: \":70000\"\n"},
 		{"port_invalid_string", "port: invalid\n"},
+		{"port_null", "port: null\n"},
 		{"port_out_of_range", "port: 70000\n"},
 		{"cache_ttl_malformed", "cache-ttl: notaduration\n"},
+		{"cache_ttl_null", "cache-ttl: null\n"},
+		{"cache_ttl_bare_integer", "cache-ttl: 5\n"},
 		{"cache_ttl_negative", "cache-ttl: -5s\n"},
 		{"bool_malformed", "collector-gui: maybe\n"},
+		{"bool_null", "collector-gui: null\n"},
 		{"log_format_invalid", "log-format: xml\n"},
+		{"log_format_null", "log-format: null\n"},
 	}
 
 	for _, tc := range cases {

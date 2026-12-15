@@ -2,7 +2,8 @@
 
 `macos-sensor-exporter` is licensed under the MIT License (`LICENSE`).
 Compiled release binaries (darwin/arm64 and darwin/amd64) link only permissive
-open-source Go modules (MIT, BSD-3-Clause, Apache-2.0) with zero GPL/LGPL/AGPL dependencies.
+open-source Go modules and nested packages (MIT, BSD-3-Clause, Apache-2.0)
+with zero GPL/LGPL/AGPL dependencies.
 
 ## Compiled Dependency & License File Manifest
 
@@ -16,6 +17,7 @@ open-source Go modules (MIT, BSD-3-Clause, Apache-2.0) with zero GPL/LGPL/AGPL d
 | `github.com/pelletier/go-toml/v2` | `v2.2.4` | `LICENSE` | `26844e4b53c5adec04e557fd7dfef281cc0205a7d355626b1c68b778b99e9e7b` |
 | `github.com/prometheus/client_golang` | `v1.23.2` | `LICENSE` | `c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4` |
 | `github.com/prometheus/client_golang` | `v1.23.2` | `NOTICE` | `8548bfb2bc1913396df38c548a6ec60b8dbcac3b0800485a40569c8bdd184471` |
+| `github.com/prometheus/client_golang` | `v1.23.2` | `internal/github.com/golang/gddo/LICENSE` | `dfffb9ec737eaba985243e95a549bd8c3a4d462032cfe603e2a6704c346427b6` |
 | `github.com/prometheus/client_model` | `v0.6.2` | `LICENSE` | `c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4` |
 | `github.com/prometheus/client_model` | `v0.6.2` | `NOTICE` | `6c79faa15168885fb88a316ae0df18f486deafddefdc16826cdc56dfbd421e24` |
 | `github.com/prometheus/common` | `v0.66.1` | `LICENSE` | `c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4` |
@@ -213,7 +215,7 @@ SOFTWARE.
 ### `github.com/prometheus/client_golang` (`v1.23.2`) — `LICENSE`
 
 ```text
-Apache License
+                                 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
 
@@ -439,10 +441,42 @@ Copyright 2010 The Go Authors
 See source code for license details.
 ```
 
+### `github.com/prometheus/client_golang` (`v1.23.2`) — `internal/github.com/golang/gddo/LICENSE`
+
+```text
+Copyright (c) 2013 The Go Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ### `github.com/prometheus/client_model` (`v0.6.2`) — `LICENSE`
 
 ```text
-Apache License
+                                 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
 
@@ -658,7 +692,7 @@ SoundCloud Ltd. (http://soundcloud.com/).
 ### `github.com/prometheus/common` (`v0.66.1`) — `LICENSE`
 
 ```text
-Apache License
+                                 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
 
@@ -924,7 +958,7 @@ SOFTWARE.
 ### `github.com/spf13/afero` (`v1.15.0`) — `LICENSE.txt`
 
 ```text
-Apache License
+                                Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
 
@@ -1129,7 +1163,7 @@ SOFTWARE.
 ### `github.com/spf13/cobra` (`v1.10.2`) — `LICENSE.txt`
 
 ```text
-Apache License
+                                Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
 
@@ -1393,7 +1427,7 @@ THE SOFTWARE.
 ### `go.yaml.in/yaml/v2` (`v2.4.2`) — `LICENSE`
 
 ```text
-Apache License
+                                 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
 

@@ -53,9 +53,28 @@ is_installed() {
     [ -f "$PLIST_PATH" ]
 }
 
+# Returns the live numeric PID if and only if launchd reports an active process.
+get_live_pid() {
+    local pid=""
+    pid="$(launchctl print "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null \
+        | awk '/^[[:space:]]*pid = [0-9]+$/ {print $3; exit}' || true)"
+    if [ -z "$pid" ]; then
+        pid="$(launchctl list 2>/dev/null | awk -v s="$SERVICE_NAME" '$3 == s && $1 ~ /^[1-9][0-9]*$/ {print $1; exit}' || true)"
+    fi
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
+        printf '%s\n' "$pid"
+        return 0
+    fi
+    return 1
+}
+
 is_running() {
+    get_live_pid >/dev/null
+}
+
+is_loaded() {
     launchctl print "${GUI_DOMAIN}/${SERVICE_NAME}" >/dev/null 2>&1 || \
-        launchctl list | awk '{print $3}' | grep -Fxq "$SERVICE_NAME"
+        launchctl list 2>/dev/null | awk '{print $3}' | grep -Fxq "$SERVICE_NAME"
 }
 
 install_service() {
@@ -74,16 +93,18 @@ install_service() {
     mkdir -p "$LAUNCH_AGENTS_DIR"
     ensure_log_dir
 
-    # Render plist with the actual resolved binary and log path (never downloading unpinned remote plists).
-    sed \
-        -e "s|/usr/local/bin/macos-sensor-exporter|${BINARY_PATH}|g" \
-        -e "s|/usr/local/var/log/macos-sensor-exporter.log|${LOG_FILE}|g" \
-        "$LOCAL_PLIST" > "$PLIST_PATH"
+    # Render plist with plutil XML-aware escaping (never raw sed substitution).
+    cp "$LOCAL_PLIST" "$PLIST_PATH"
+    plutil -replace ProgramArguments.0 -string "$BINARY_PATH" "$PLIST_PATH"
+    plutil -replace StandardOutPath -string "$LOG_FILE" "$PLIST_PATH"
+    plutil -replace StandardErrorPath -string "$LOG_FILE" "$PLIST_PATH"
     plutil -lint "$PLIST_PATH" >/dev/null
     echo -e "${GREEN}✓${NC} Installed plist to $PLIST_PATH (binary=$BINARY_PATH)"
 
-    launchctl bootout "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
-        launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    if is_loaded; then
+        launchctl bootout "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
+            launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    fi
 
     if ! launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null; then
         launchctl load -w "$PLIST_PATH"
@@ -92,17 +113,25 @@ install_service() {
         launchctl start "$SERVICE_NAME"
 
     sleep 1
-    if ! is_running; then
-        echo -e "${RED}Error:${NC} launchd did not report ${SERVICE_NAME} as active after install" >&2
+    PID="$(get_live_pid || true)"
+    if [ -z "$PID" ]; then
+        echo -e "${RED}Error:${NC} launchd did not report a live running PID for ${SERVICE_NAME} after install" >&2
         exit 1
     fi
-    echo -e "${GREEN}✓${NC} Service installed and running"
+    echo -e "${GREEN}✓${NC} Service installed and running (PID $PID)"
 }
 
 uninstall_service() {
     echo "Uninstalling ${SERVICE_NAME} service..."
-    launchctl bootout "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
-        launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    if is_loaded; then
+        launchctl bootout "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
+            launchctl unload "$PLIST_PATH"
+        sleep 1
+        if is_running; then
+            echo -e "${RED}Error:${NC} ${SERVICE_NAME} is still running after unload" >&2
+            exit 1
+        fi
+    fi
 
     if [ -f "$PLIST_PATH" ]; then
         rm -f "$PLIST_PATH"
@@ -117,7 +146,7 @@ start_service() {
         exit 1
     fi
     echo "Starting ${SERVICE_NAME}..."
-    if ! is_running; then
+    if ! is_loaded; then
         if ! launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null; then
             launchctl load -w "$PLIST_PATH"
         fi
@@ -126,11 +155,12 @@ start_service() {
         launchctl start "$SERVICE_NAME"
 
     sleep 1
-    if ! is_running; then
-        echo -e "${RED}Error:${NC} Failed to start ${SERVICE_NAME}" >&2
+    PID="$(get_live_pid || true)"
+    if [ -z "$PID" ]; then
+        echo -e "${RED}Error:${NC} Failed to start ${SERVICE_NAME} (no live PID reported by launchd)" >&2
         exit 1
     fi
-    echo -e "${GREEN}✓${NC} Service started"
+    echo -e "${GREEN}✓${NC} Service started (PID $PID)"
 }
 
 stop_service() {
@@ -139,8 +169,15 @@ stop_service() {
         exit 1
     fi
     echo "Stopping ${SERVICE_NAME}..."
-    launchctl bootout "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
-        launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    if is_loaded; then
+        launchctl bootout "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
+            launchctl unload "$PLIST_PATH"
+    fi
+    sleep 1
+    if is_running; then
+        echo -e "${RED}Error:${NC} ${SERVICE_NAME} is still running after stop" >&2
+        exit 1
+    fi
     echo -e "${GREEN}✓${NC} Service stopped"
 }
 
@@ -160,12 +197,11 @@ show_status() {
         return
     fi
 
-    if is_running; then
-        echo -e "Status: ${GREEN}✓${NC} Running"
-        PID="$(launchctl list | awk -v s="$SERVICE_NAME" '$3 == s {print $1}')"
-        if [ -n "$PID" ] && [ "$PID" != "-" ]; then
-            echo "PID: $PID"
-        fi
+    PID="$(get_live_pid || true)"
+    if [ -n "$PID" ]; then
+        echo -e "Status: ${GREEN}✓${NC} Running (PID $PID)"
+    elif is_loaded; then
+        echo -e "Status: ${YELLOW}⚠${NC} Loaded in launchd but not running (no live PID)"
     else
         echo -e "Status: ${RED}✗${NC} Not running"
     fi

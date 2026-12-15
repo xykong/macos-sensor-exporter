@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
 # macOS Sensor Exporter v2 Installation Script
-# Downloads the latest v2.x (or explicit VERSION) precompiled GitHub release binary,
-# verifies its SHA256 digest against checksums.txt AND verifies the extracted binary's
-# --version output BEFORE replacing the installed binary.
+# Downloads the latest stable v2.x (or explicit VERSION) precompiled GitHub release binary,
+# verifies its SHA256 digest against checksums.txt AND verifies the exact version token
+# reported by --version BEFORE replacing the installed binary.
 #
 # Usage:
-#   ./install.sh                  # installs latest v2.x GitHub release
+#   ./install.sh                  # installs latest stable v2.x GitHub release
 #   VERSION=2.0.0 ./install.sh    # installs specific release version
 #
 
@@ -38,12 +38,27 @@ case "$ARCH" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-    # Resolve the newest non-draft release matching the intended major version (v2.*).
-    TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=20" \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-        | grep -E "^v${MAJOR}\." | head -n 1 || true)"
+    # Resolve the newest stable (non-draft, non-prerelease) v<MAJOR>.x.y tag via structured JSON parsing.
+    RELEASES_JSON="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=30")"
+    if command -v python3 >/dev/null 2>&1; then
+        TAG="$(printf '%s' "$RELEASES_JSON" | python3 -c '
+import json, re, sys
+major = sys.argv[1]
+pat = re.compile(rf"^v{re.escape(major)}\.[0-9]+\.[0-9]+$")
+for rel in json.load(sys.stdin):
+    if rel.get("draft") or rel.get("prerelease"):
+        continue
+    tag = rel.get("tag_name", "")
+    if pat.match(tag):
+        print(tag)
+        break
+' "$MAJOR")"
+    else
+        echo "Error: python3 is required to select a stable v${MAJOR}.x release from GitHub API JSON. Pass VERSION=<x.y.z> explicitly." >&2
+        exit 1
+    fi
     if [ -z "$TAG" ]; then
-        echo "Error: no published v${MAJOR}.x release found for ${REPO}. Pass VERSION=<x.y.z> explicitly if needed." >&2
+        echo "Error: no published stable v${MAJOR}.x.y release found for ${REPO}. Pass VERSION=<x.y.z> explicitly if needed." >&2
         exit 1
     fi
     VERSION="${TAG#v}"
@@ -79,15 +94,17 @@ if [ -z "$EXPECTED_LINE" ]; then
 fi
 printf '%s\n' "$EXPECTED_LINE" | shasum -a 256 -c -
 
-echo "Extracting and verifying binary version..."
+echo "Extracting and verifying exact binary version..."
 tar -xzf "$ARCHIVE_NAME"
 if [ ! -x "./${BINARY_NAME}" ]; then
     echo "Error: extracted archive does not contain executable ${BINARY_NAME}" >&2
     exit 1
 fi
 BIN_VER="$("./${BINARY_NAME}" --version)"
-if ! printf '%s\n' "$BIN_VER" | grep -Fq "$VERSION"; then
-    echo "Error: extracted binary version (${BIN_VER}) does not match expected ${VERSION}" >&2
+# Expected format: "macos-sensor-exporter version <VERSION> (commit ...)"
+BIN_TOKEN="$(printf '%s\n' "$BIN_VER" | awk '{print $3}')"
+if [ "$BIN_TOKEN" != "$VERSION" ]; then
+    echo "Error: extracted binary version token (${BIN_TOKEN:-empty}) from '${BIN_VER}' does not equal expected '${VERSION}'" >&2
     exit 1
 fi
 

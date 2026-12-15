@@ -80,18 +80,21 @@ func configureLogger(isVerbose bool, format string) error {
 
 // loadCommandConfig constructs an isolated Viper instance bound to cmd's local and
 // inherited flags with precedence: changed CLI flag > MACOS_SENSOR_* env var > config file > default.
-// Unreadable or malformed explicit --config files fail fast instead of falling back silently.
+// Unreadable explicit --config files and explicit YAML null values fail fast instead of
+// silently falling back to wildcard listeners or zero defaults.
 func loadCommandConfig(cmd *cobra.Command, explicitConfig string) (*viper.Viper, error) {
 	v := viper.New()
 	v.SetEnvPrefix("MACOS_SENSOR")
 	v.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
 	v.AutomaticEnv()
 
+	configLoaded := false
 	if explicitConfig != "" {
 		v.SetConfigFile(explicitConfig)
 		if err := v.ReadInConfig(); err != nil {
 			return nil, fmt.Errorf("failed to read config file %q: %w", explicitConfig, err)
 		}
+		configLoaded = true
 	} else {
 		if home, err := os.UserHomeDir(); err == nil {
 			v.AddConfigPath(home)
@@ -103,6 +106,29 @@ func loadCommandConfig(cmd *cobra.Command, explicitConfig string) (*viper.Viper,
 			var notFound viper.ConfigFileNotFoundError
 			if !errors.As(err, &notFound) {
 				return nil, fmt.Errorf("failed to read config file: %w", err)
+			}
+		} else {
+			configLoaded = true
+		}
+	}
+
+	// Detect explicit YAML `key: null` entries BEFORE binding flag defaults so an explicit
+	// null (e.g. `listen-address: null` or `port:`) never silently falls back to a wildcard
+	// listener or zero default. Note: Viper's InConfig(k) returns false when the value is
+	// nil, whereas AllKeys() on a fresh Viper instance contains only keys loaded from the
+	// config file.
+	if configLoaded {
+		for _, k := range v.AllKeys() {
+			if v.Get(k) == nil {
+				if cmd != nil {
+					if fl := cmd.Flags().Lookup(k); fl != nil && fl.Changed {
+						continue
+					}
+					if fl := cmd.InheritedFlags().Lookup(k); fl != nil && fl.Changed {
+						continue
+					}
+				}
+				return nil, fmt.Errorf("invalid null value for %q in config file %q", k, v.ConfigFileUsed())
 			}
 		}
 	}
@@ -136,7 +162,7 @@ func loadCommandConfig(cmd *cobra.Command, explicitConfig string) (*viper.Viper,
 }
 
 // Strict typed accessors reject malformed YAML/env types (e.g. a YAML sequence for
-// listen-address or "invalid" for port/cache-ttl/bool) instead of silently coercing to zero.
+// listen-address, bare numeric cache-ttl without units, or "invalid" for port/bool).
 func getStrictString(v *viper.Viper, key string) (string, error) {
 	raw := v.Get(key)
 	if raw == nil {
@@ -187,17 +213,23 @@ func getStrictDuration(v *viper.Viper, key string) (time.Duration, error) {
 	case time.Duration:
 		out = val
 	case int:
-		out = time.Duration(val)
+		if val != 0 {
+			return 0, fmt.Errorf("invalid %q value %d: nonzero duration must include a unit (e.g. \"%ds\")", key, val, val)
+		}
+		out = 0
 	case int64:
-		out = time.Duration(val)
+		if val != 0 {
+			return 0, fmt.Errorf("invalid %q value %d: nonzero duration must include a unit (e.g. \"%ds\")", key, val, val)
+		}
+		out = 0
 	case string:
 		parsed, err := time.ParseDuration(strings.TrimSpace(val))
 		if err != nil {
-			return 0, fmt.Errorf("invalid %q value %q: expected Go duration (e.g. 1s, 500ms, 0s)", key, val)
+			return 0, fmt.Errorf("invalid %q value %q: expected Go duration with unit (e.g. 1s, 500ms, 0s)", key, val)
 		}
 		out = parsed
 	default:
-		return 0, fmt.Errorf("invalid %q value %v (type %T): expected duration", key, raw, raw)
+		return 0, fmt.Errorf("invalid %q value %v (type %T): expected duration string (e.g. 1s)", key, raw, raw)
 	}
 	if out < 0 {
 		return 0, fmt.Errorf("invalid %q value %s: must be non-negative", key, out)

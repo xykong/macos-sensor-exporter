@@ -179,6 +179,12 @@ func TestGoldenReplayAppleSiliconM4M5AndV1Aliases(t *testing.T) {
 	if !ok || ibSpec.LegacyID != "Battery Rail" {
 		t.Fatalf("expected IB0R -> Battery Rail, got ok=%v spec=%+v", ok, ibSpec)
 	}
+	tb0, _ := ClassifyKey(KeyMeta{Key: "TB0T", DataType: "flt", DataSize: 4}, platform.FamilyM5, false)
+	tb1, _ := ClassifyKey(KeyMeta{Key: "TB1T", DataType: "flt", DataSize: 4}, platform.FamilyM5, false)
+	tb2, _ := ClassifyKey(KeyMeta{Key: "TB2T", DataType: "flt", DataSize: 4}, platform.FamilyM5, false)
+	if tb0.LegacyID != "Battery" || tb1.LegacyID != "Battery 1" || tb2.LegacyID != "Battery 2" {
+		t.Fatalf("R04 TB* legacy IDs mismatch: TB0T=%q TB1T=%q TB2T=%q", tb0.LegacyID, tb1.LegacyID, tb2.LegacyID)
+	}
 
 	if ok, reason := model.ValidateReading(model.CategoryFan, 0.0); !ok {
 		t.Fatalf("fan 0 RPM must be accepted, got rejected (%s)", reason)
@@ -217,19 +223,42 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 		t.Fatalf("expected complete inventory of 3 entries, got complete=%v len=%d", col.discoveryComplete, len(col.entries))
 	}
 
-	// 3. Degraded partial refresh (only 1 survivor + metaErrors=2 + missing FNum) MUST NOT shrink prior good inventory!
-	oneSurvivor := []discoveredEntry{{meta: KeyMeta{Key: "Tp01", DataType: "flt", DataSize: 4}}}
-	if err := col.applyDiscoveryResultLocked(oneSurvivor, map[string]KeyMeta{}, false, 0, 2, t0.Add(time.Hour)); err != nil {
+	// 3. Degraded partial refresh with DIFFERENT equal-size partial subset (Tp03 instead of Tp02)
+	// MUST union-merge by key identity so Tp02 is NEVER lost (R02)!
+	partialDifferent := []discoveredEntry{
+		{meta: KeyMeta{Key: "Tp01", DataType: "flt", DataSize: 4}},
+		{meta: KeyMeta{Key: "Tp03", DataType: "flt", DataSize: 4}},
+		{meta: KeyMeta{Key: "Tg0C", DataType: "flt", DataSize: 4}},
+	}
+	if err := col.applyDiscoveryResultLocked(partialDifferent, map[string]KeyMeta{}, false, 1, 0, t0.Add(time.Hour)); err != nil {
 		t.Fatalf("degraded refresh error: %v", err)
 	}
-	if len(col.entries) != 3 {
-		t.Fatalf("R02 violation: partial refresh shrank inventory from 3 to %d", len(col.entries))
+	if len(col.entries) != 4 {
+		t.Fatalf("R02 violation: partial refresh should union-preserve Tp02 alongside Tp03 (want 4 entries, got %d)", len(col.entries))
 	}
 	if _, ok := col.fanMetas["FNum"]; !ok {
 		t.Fatalf("R02 violation: partial refresh lost FNum from prior good fan inventory")
 	}
 	if col.discoveryComplete {
 		t.Fatalf("degraded refresh must clear discoveryComplete so recovery retries")
+	}
+
+	// 4. Truncated scan MUST NOT be treated as complete (R02).
+	if err := col.applyDiscoveryResultLocked(partialDifferent, fansOnly, true, 0, 0, t0.Add(2*time.Hour)); err != nil {
+		t.Fatalf("truncated scan error: %v", err)
+	}
+	if col.discoveryComplete {
+		t.Fatalf("R02 violation: truncated scan must not set discoveryComplete=true")
+	}
+
+	// 5. Empty inventory MUST honor scheduled backoff (R02).
+	emptyCol := NewCollector(false)
+	_ = emptyCol.applyDiscoveryResultLocked(nil, nil, false, 1, 0, t0)
+	if emptyCol.shouldRunDiscoveryLocked(t0.Add(5 * time.Second)) {
+		t.Fatalf("R02 violation: empty inventory bypassed scheduled backoff")
+	}
+	if !emptyCol.shouldRunDiscoveryLocked(t0.Add(20 * time.Second)) {
+		t.Fatalf("empty inventory should retry once backoff elapses")
 	}
 }
 

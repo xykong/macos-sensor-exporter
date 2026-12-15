@@ -94,6 +94,11 @@ func NewHTTPHandler(engine *Engine, cfg ServerConfig) (http.Handler, *prometheus
 			promHandler.ServeHTTP(w, r)
 		case "/healthz":
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			if engine.IsStalled() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("STALLED\n"))
+				return
+			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("OK\n"))
 		case "/":
