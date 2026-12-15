@@ -461,7 +461,7 @@ func (e *Engine) runAll(ctx context.Context) *model.Snapshot {
 		if p.StorageTrunc {
 			snap.StorageTrunc = true
 		}
-		if p.IOReport.Available {
+		if p.IOReport.Available || p.IOReport.OverflowCount > 0 || p.IOReport.OverflowSaturated || p.IOReport.ResetOverflow {
 			snap.IOReport = p.IOReport
 		}
 		if p.GUISession.Available {

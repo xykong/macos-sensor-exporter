@@ -38,6 +38,11 @@ typedef struct {
     int                   reset_overflow;
     uint64_t              reset_hashes[MSE_MAX_IOREPORT_RESETS];
 
+    int                   anon_collision_count;
+    int                   anon_collision_overflow;
+    int                   anon_uncertain;
+    uint64_t              anon_collision_hashes[MSE_MAX_IOREPORT_RESETS];
+
     int      gpu_subscribed;
     int      gpu_sample_ok;
     int      has_uv_warn_instances;
@@ -55,6 +60,8 @@ typedef struct {
     int      non_agg_used;
     int      rejected_count;
     uint64_t rejected_hashes[MSE_MAX_IOREPORT_REJECTED];
+    uint8_t  rejected_is_anon[MSE_MAX_IOREPORT_REJECTED];
+    uint8_t  reset_is_anon[MSE_MAX_IOREPORT_RESETS];
     int      agg_family_counts[16];
 } mse_ioreport_budget_state_t;
 

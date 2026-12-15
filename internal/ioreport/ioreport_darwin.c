@@ -417,19 +417,46 @@ static double mse_unit_to_joules(int64_t raw, const char *unit) {
     return 0.0;
 }
 
-static void mse_ior_record_overflow_unique(mse_ioreport_snapshot_t *out, mse_ioreport_budget_state_t *bstate, uint64_t id_hash) {
+static void mse_ior_record_anon_collision(mse_ioreport_snapshot_t *out, uint64_t id_hash) {
+    for (int i = 0; i < out->anon_collision_count; i++) {
+        if (out->anon_collision_hashes[i] == id_hash) {
+            return;
+        }
+    }
+    if (out->anon_collision_count < MSE_MAX_IOREPORT_RESETS) {
+        out->anon_collision_hashes[out->anon_collision_count++] = id_hash;
+    } else {
+        out->anon_collision_overflow = 1;
+        out->anon_uncertain = 1;
+    }
+}
+
+static void mse_ior_record_overflow_unique(
+    mse_ioreport_snapshot_t *out,
+    mse_ioreport_budget_state_t *bstate,
+    uint64_t id_hash,
+    int is_anon
+) {
     for (int i = 0; i < bstate->rejected_count; i++) {
         if (bstate->rejected_hashes[i] == id_hash) {
+            if (is_anon && bstate->rejected_is_anon[i]) {
+                mse_ior_record_anon_collision(out, id_hash);
+            }
             return;
         }
     }
     if (bstate->rejected_count < MSE_MAX_IOREPORT_REJECTED) {
-        bstate->rejected_hashes[bstate->rejected_count++] = id_hash;
+        int idx = bstate->rejected_count++;
+        bstate->rejected_hashes[idx] = id_hash;
+        bstate->rejected_is_anon[idx] = is_anon ? 1 : 0;
         out->energy_overflow++;
     } else {
         /* Tracking table saturated: stop incrementing so energy_overflow remains an exact
          * lower bound of provably distinct rejected IDs rather than counting duplicates. */
         out->energy_overflow_saturated = 1;
+        if (is_anon) {
+            out->anon_uncertain = 1;
+        }
     }
 }
 
@@ -455,44 +482,84 @@ int mse_ioreport_append_energy_record(
         id_hash = mse_ioreport_channel_hash(driver_id, channel_id, subgroup, channel, unit);
     }
 
+    const int is_anon = (driver_id == 0 && channel_id == 0);
+
     /* Record unique zero observations without consuming positive capacity; signal overflow
-     * if >MSE_MAX_IOREPORT_RESETS unique zeros occur so Go invalidates uncertain baselines. */
+     * if >MSE_MAX_IOREPORT_RESETS unique zeros occur so Go invalidates uncertain baselines.
+     * Separately track proven anonymous (0,0) collisions (zero-zero, pos-zero) AND set
+     * anon_uncertain whenever reset_overflow prevents excluding an anonymous collision. */
     if (raw <= 0) {
         if (raw == 0) {
-            if (driver_id == 0 && channel_id == 0) {
-                /* If an anonymous provider shares metadata with an existing anonymous entry,
-                 * mark the entry ambiguous so power/energy cannot be mixed across sources. */
+            if (is_anon) {
                 for (int i = 0; i < out->energy_count; i++) {
                     if (out->energy[i].id_hash == id_hash &&
                         out->energy[i].driver_id == 0 && out->energy[i].channel_id == 0) {
                         out->energy[i].ambiguous = 1;
+                        mse_ior_record_anon_collision(out, id_hash);
+                    }
+                }
+                for (int i = 0; i < bstate->rejected_count; i++) {
+                    if (bstate->rejected_hashes[i] == id_hash && bstate->rejected_is_anon[i]) {
+                        mse_ior_record_anon_collision(out, id_hash);
                     }
                 }
             }
             for (int i = 0; i < out->reset_count; i++) {
                 if (out->reset_hashes[i] == id_hash) {
+                    if (is_anon && bstate->reset_is_anon[i]) {
+                        mse_ior_record_anon_collision(out, id_hash);
+                    }
                     return 0;
                 }
             }
             if (out->reset_count < MSE_MAX_IOREPORT_RESETS) {
-                out->reset_hashes[out->reset_count++] = id_hash;
+                int ridx = out->reset_count++;
+                out->reset_hashes[ridx] = id_hash;
+                bstate->reset_is_anon[ridx] = is_anon ? 1 : 0;
             } else {
                 out->reset_overflow = 1;
+                if (is_anon) {
+                    out->anon_uncertain = 1;
+                }
+            }
+            if (is_anon && out->reset_overflow != 0) {
+                out->anon_uncertain = 1;
             }
         }
         return 0;
     }
 
     /* Deduplicate retained records by stable source identity BEFORE budgeting.
-     * If two items both lack valid source IDs (driver_id==0 && channel_id==0) and collide on
-     * metadata, flag the entry ambiguous so Go suppresses mixing across distinct anonymous sources. */
+     * Proven anonymous (0,0) collisions are recorded in anon_collision_hashes so Go persists
+     * suppression across scrapes even when reset_overflow also occurs in the same frame. */
     for (int i = 0; i < out->energy_count; i++) {
         if (out->energy[i].id_hash == id_hash) {
-            if (driver_id == 0 && channel_id == 0 &&
-                out->energy[i].driver_id == 0 && out->energy[i].channel_id == 0) {
+            if (is_anon && out->energy[i].driver_id == 0 && out->energy[i].channel_id == 0) {
                 out->energy[i].ambiguous = 1;
+                mse_ior_record_anon_collision(out, id_hash);
             }
             return 0;
+        }
+    }
+
+    int proven_anon_collision = 0;
+    if (is_anon) {
+        for (int i = 0; i < out->reset_count; i++) {
+            if (out->reset_hashes[i] == id_hash && bstate->reset_is_anon[i]) {
+                proven_anon_collision = 1;
+                mse_ior_record_anon_collision(out, id_hash);
+                break;
+            }
+        }
+        for (int i = 0; i < bstate->rejected_count; i++) {
+            if (bstate->rejected_hashes[i] == id_hash && bstate->rejected_is_anon[i]) {
+                proven_anon_collision = 1;
+                mse_ior_record_anon_collision(out, id_hash);
+                break;
+            }
+        }
+        if (out->reset_overflow != 0) {
+            out->anon_uncertain = 1;
         }
     }
 
@@ -500,18 +567,18 @@ int mse_ioreport_append_energy_record(
     int agg_fam = mse_ior_aggregate_family(channel);
 
     if (out->energy_count >= MSE_MAX_IOREPORT_ENERGY) {
-        mse_ior_record_overflow_unique(out, bstate, id_hash);
+        mse_ior_record_overflow_unique(out, bstate, id_hash, is_anon);
         return 0;
     }
     if (agg_fam >= 0) {
         /* Aggregate families strictly use their per-family reserved quota (MSE_MAX_AGG_PER_FAMILY)
          * and never spill into detail slots regardless of arrival order. */
         if (bstate->agg_family_counts[agg_fam] >= MSE_MAX_AGG_PER_FAMILY) {
-            mse_ior_record_overflow_unique(out, bstate, id_hash);
+            mse_ior_record_overflow_unique(out, bstate, id_hash, is_anon);
             return 0;
         }
     } else if (bstate->non_agg_used >= non_agg_limit) {
-        mse_ior_record_overflow_unique(out, bstate, id_hash);
+        mse_ior_record_overflow_unique(out, bstate, id_hash, is_anon);
         return 0;
     }
 
@@ -525,19 +592,7 @@ int mse_ioreport_append_energy_record(
     dst->driver_id = driver_id;
     dst->channel_id = channel_id;
     dst->id_hash = id_hash;
-    dst->ambiguous = 0;
-    if (driver_id == 0 && channel_id == 0) {
-        if (out->reset_overflow != 0) {
-            dst->ambiguous = 1;
-        } else {
-            for (int i = 0; i < out->reset_count; i++) {
-                if (out->reset_hashes[i] == id_hash) {
-                    dst->ambiguous = 1;
-                    break;
-                }
-            }
-        }
-    }
+    dst->ambiguous = (proven_anon_collision || (is_anon && out->reset_overflow != 0)) ? 1 : 0;
     if (subgroup != NULL) {
         strncpy(dst->subgroup, subgroup, sizeof(dst->subgroup) - 1);
     }
@@ -554,11 +609,12 @@ void mse_ioreport_finalize_energy_snapshot(mse_ioreport_snapshot_t *out) {
     }
     /* When reset_hashes overflowed, an anonymous (0,0) zero-reset could have been evicted
      * regardless of whether zero arrived before or after positive; mark all anonymous (0,0)
-     * entries ambiguous so cross-source power is never derived. */
+     * entries ambiguous AND flag anon_uncertain so Go halts anonymous power derivation. */
     if (out->reset_overflow != 0) {
         for (int i = 0; i < out->energy_count; i++) {
             if (out->energy[i].driver_id == 0 && out->energy[i].channel_id == 0) {
                 out->energy[i].ambiguous = 1;
+                out->anon_uncertain = 1;
             }
         }
     }

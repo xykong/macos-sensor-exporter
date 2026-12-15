@@ -725,9 +725,11 @@ func (c *V2Collector) emitV2(ch chan<- prometheus.Metric, pub *PublishedSnapshot
 		}
 	}
 
-	// Opt-in IOReport (per-field throttle validity + verified clamp CLTM + overflow count)
-	if snap.IOReport.Available {
+	// Opt-in IOReport (per-field throttle validity + verified clamp CLTM + overflow diagnostics)
+	if snap.IOReport.Available || snap.IOReport.OverflowCount > 0 || snap.IOReport.OverflowSaturated || snap.IOReport.ResetOverflow {
 		emit("ior_ovf", c.descIOROverflow, prometheus.GaugeValue, float64(snap.IOReport.OverflowCount))
+	}
+	if snap.IOReport.Available {
 		seenIORChan := make(map[string]struct{}, len(snap.IOReport.Energy))
 		for _, chData := range snap.IOReport.Energy {
 			cid := chData.ChannelID

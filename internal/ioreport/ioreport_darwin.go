@@ -297,6 +297,16 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		}
 	}
 
+	var anonCollisions []uint64
+	if raw.anon_collision_count > 0 {
+		an := int(raw.anon_collision_count)
+		anonCollisions = make([]uint64, an)
+		for i := range an {
+			anonCollisions[i] = uint64(raw.anon_collision_hashes[i])
+		}
+	}
+	anonUncertain := raw.anon_uncertain != 0 || raw.anon_collision_overflow != 0
+
 	var th rawThrottleSample
 	if raw.gpu_sample_ok != 0 {
 		th = rawThrottleSample{
@@ -317,6 +327,7 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		raw.energy_subscribed != 0, raw.energy_sample_ok != 0,
 		raw.gpu_subscribed != 0, raw.gpu_sample_ok != 0,
 		samples, resetHashes, raw.reset_overflow != 0,
+		anonCollisions, anonUncertain,
 		th, uint64(raw.energy_overflow), raw.energy_overflow_saturated != 0,
 		func() { C.mse_ioreport_reopen_energy(c.handle) },
 		func() { C.mse_ioreport_reopen_gpu(c.handle) },
@@ -327,7 +338,8 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 
 // finishSampleLocked applies resets, ambiguity filtering, and normalization FIRST, then
 // evaluates group health and Collect return status strictly from surviving usable observations
-// (preventing filtered-to-empty samples from silently reporting success=1).
+// (never treating overflow-only diagnostics as a successful scrape while still preserving
+// overflow/truncated diagnostics on snap.IOReport).
 func (c *Collector) finishSampleLocked(
 	sampleTime time.Time,
 	energySubscribed, energySampleOK bool,
@@ -335,6 +347,8 @@ func (c *Collector) finishSampleLocked(
 	samples []rawEnergySample,
 	resetHashes []uint64,
 	resetOverflow bool,
+	anonCollisions []uint64,
+	anonUncertain bool,
 	th rawThrottleSample,
 	overflowCount uint64,
 	overflowSaturated bool,
@@ -343,12 +357,13 @@ func (c *Collector) finishSampleLocked(
 ) (model.IOReportData, error) {
 	data := c.processSampleLocked(
 		sampleTime, samples, resetHashes,
-		resetOverflow, th,
-		overflowCount, overflowSaturated,
+		resetOverflow, anonCollisions, anonUncertain,
+		th, overflowCount, overflowSaturated,
 	)
 
 	hasVerifiedResets := energySampleOK && (len(resetHashes) > 0 || resetOverflow)
-	energyUsable := energySampleOK && (len(data.Energy) > 0 || hasVerifiedResets || overflowCount > 0)
+	// OverflowCount is a pure diagnostic counter, NOT a usable observation (R12).
+	energyUsable := energySampleOK && (len(data.Energy) > 0 || hasVerifiedResets)
 	gpuUsable := gpuSampleOK && data.Throttle.Available
 
 	c.evaluateGroupHealthLocked(
@@ -359,6 +374,8 @@ func (c *Collector) finishSampleLocked(
 	)
 
 	if !energyUsable && !gpuUsable {
+		// Preserve OverflowCount/OverflowSaturated/ResetOverflow for collector_truncated &
+		// overflow diagnostic metrics while marking Available=false and failing the scrape.
 		data.Available = false
 		return data, fmt.Errorf("libIOReport returned no usable Energy Model or GPU Stats observations")
 	}
@@ -366,13 +383,16 @@ func (c *Collector) finishSampleLocked(
 }
 
 // processSampleLocked updates per-channel baselines, invalidates zero-reset or reset-overflow
-// baselines, expires stale channels, computes interval power and verified-clamp CLTM activity,
+// baselines, persists proven anonymous collisions and overflow-induced anonymous uncertainty,
+// expires stale channels, computes interval power and verified-clamp CLTM activity,
 // and emits deterministic 64-bit ChannelIDs from first publication.
 func (c *Collector) processSampleLocked(
 	now time.Time,
 	samples []rawEnergySample,
 	resetHashes []uint64,
 	resetOverflow bool,
+	anonCollisions []uint64,
+	anonUncertain bool,
 	th rawThrottleSample,
 	overflowCount uint64,
 	overflowSaturated bool,
@@ -426,10 +446,11 @@ func (c *Collector) processSampleLocked(
 		joules    float64
 	}
 
-	// Detect and persist proven anonymous-ID collisions (driverID==0 && channelID==0 sharing
-	// idHash) for the lifetime of this subscription (bounded by ioreportMaxKnownAmbiguous) so
-	// alternating visibility across scrapes can never derive cross-source power (R15).
+	// Persist proven anonymous (0,0) collisions unconditionally (even when resetOverflow is also
+	// true in the same frame!) and halt anonymous power derivation conservatively whenever
+	// capacity overflow prevents tracking full anonymous collision identity (R15).
 	recordKnownAmbiguous := func(idHash uint64) {
+		delete(c.baselines, idHash)
 		if _, exists := c.knownAmbiguous[idHash]; exists {
 			return
 		}
@@ -438,6 +459,13 @@ func (c *Collector) processSampleLocked(
 		} else {
 			c.ambiguousSaturated = true
 		}
+	}
+
+	for _, h := range anonCollisions {
+		recordKnownAmbiguous(h)
+	}
+	if anonUncertain {
+		c.ambiguousSaturated = true
 	}
 
 	scrapeAmbiguous := make(map[uint64]struct{})
@@ -449,12 +477,21 @@ func (c *Collector) processSampleLocked(
 		}
 		if s.ambiguous {
 			scrapeAmbiguous[idHash] = struct{}{}
-			if s.driverID == 0 && s.channelID == 0 && !resetOverflow {
-				recordKnownAmbiguous(idHash)
+			if s.driverID == 0 && s.channelID == 0 {
+				if resetOverflow {
+					c.ambiguousSaturated = true
+				} else {
+					recordKnownAmbiguous(idHash)
+				}
 			}
 			continue
 		}
 		if s.driverID == 0 && s.channelID == 0 {
+			if resetOverflow {
+				c.ambiguousSaturated = true
+				scrapeAmbiguous[idHash] = struct{}{}
+				continue
+			}
 			if _, dup := seenAnon[idHash]; dup {
 				scrapeAmbiguous[idHash] = struct{}{}
 				recordKnownAmbiguous(idHash)
@@ -514,7 +551,7 @@ func (c *Collector) processSampleLocked(
 	})
 
 	data := model.IOReportData{
-		Available:         len(prep) > 0 || throttle.Available || overflowCount > 0 || overflowSaturated || resetOverflow,
+		Available:         len(prep) > 0 || throttle.Available || resetOverflow,
 		Throttle:          throttle,
 		OverflowCount:     overflowCount,
 		OverflowSaturated: overflowSaturated,
@@ -617,7 +654,19 @@ type rawBudgetItem struct {
 	raw       int64
 }
 
-func replayCBudget(items []rawBudgetItem) (channels []string, ambiguousFlags []bool, resetHashes []uint64, resetOverflow bool, overflow uint64, overflowSaturated bool) {
+type budgetReplayResult struct {
+	samples           []rawEnergySample
+	channels          []string
+	ambiguousFlags    []bool
+	resetHashes       []uint64
+	resetOverflow     bool
+	anonCollisions    []uint64
+	anonUncertain     bool
+	overflow          uint64
+	overflowSaturated bool
+}
+
+func replayCBudgetFull(items []rawBudgetItem) budgetReplayResult {
 	snap := new(C.mse_ioreport_snapshot_t)
 	bstate := new(C.mse_ioreport_budget_state_t)
 	for _, it := range items {
@@ -634,12 +683,38 @@ func replayCBudget(items []rawBudgetItem) (channels []string, ambiguousFlags []b
 		C.free(unsafe.Pointer(cun))
 	}
 	C.mse_ioreport_finalize_energy_snapshot(snap)
+	res := budgetReplayResult{
+		resetOverflow:     snap.reset_overflow != 0,
+		anonUncertain:     snap.anon_uncertain != 0 || snap.anon_collision_overflow != 0,
+		overflow:          uint64(snap.energy_overflow),
+		overflowSaturated: snap.energy_overflow_saturated != 0,
+	}
 	for i := range int(snap.energy_count) {
-		channels = append(channels, C.GoString(&snap.energy[i].channel[0]))
-		ambiguousFlags = append(ambiguousFlags, snap.energy[i].ambiguous != 0)
+		e := snap.energy[i]
+		chName := C.GoString(&e.channel[0])
+		res.channels = append(res.channels, chName)
+		res.ambiguousFlags = append(res.ambiguousFlags, e.ambiguous != 0)
+		res.samples = append(res.samples, rawEnergySample{
+			driverID:  uint64(e.driver_id),
+			channelID: uint64(e.channel_id),
+			idHash:    uint64(e.id_hash),
+			ambiguous: e.ambiguous != 0,
+			subgroup:  C.GoString(&e.subgroup[0]),
+			channel:   chName,
+			unit:      C.GoString(&e.unit[0]),
+			joules:    float64(e.value_joules),
+		})
 	}
 	for i := range int(snap.reset_count) {
-		resetHashes = append(resetHashes, uint64(snap.reset_hashes[i]))
+		res.resetHashes = append(res.resetHashes, uint64(snap.reset_hashes[i]))
 	}
-	return channels, ambiguousFlags, resetHashes, snap.reset_overflow != 0, uint64(snap.energy_overflow), snap.energy_overflow_saturated != 0
+	for i := range int(snap.anon_collision_count) {
+		res.anonCollisions = append(res.anonCollisions, uint64(snap.anon_collision_hashes[i]))
+	}
+	return res
+}
+
+func replayCBudget(items []rawBudgetItem) (channels []string, ambiguousFlags []bool, resetHashes []uint64, resetOverflow bool, overflow uint64, overflowSaturated bool) {
+	r := replayCBudgetFull(items)
+	return r.channels, r.ambiguousFlags, r.resetHashes, r.resetOverflow, r.overflow, r.overflowSaturated
 }

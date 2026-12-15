@@ -209,7 +209,7 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 
 	// 1. Fan-only partial discovery (0 temperature entries): must NOT mark complete, schedules retry.
 	fansOnly := map[string]KeyMeta{"FNum": {Key: "FNum", DataType: "ui8", DataSize: 1}}
-	if err := col.applyDiscoveryResultLocked(nil, fansOnly, false, 3, 0, t0); err != nil {
+	if err := col.applyDiscoveryResultLocked(nil, fansOnly, false, 3, 0, nil, t0); err != nil {
 		t.Fatalf("fan-only partial discovery should succeed temporarily: %v", err)
 	}
 	if col.discoveryComplete {
@@ -219,13 +219,28 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 		t.Fatalf("incomplete discovery must retry after backoff window")
 	}
 
+	// 1b. R02d: Split-batch fan discovery — batch 1 had FNum only, batch 2 finds F0Ac only (with index error):
+	// MUST merge F0Ac into existing FNum inventory instead of dropping it!
+	if err := col.applyDiscoveryResultLocked(nil, map[string]KeyMeta{"F0Ac": {Key: "F0Ac", DataType: "fpe2", DataSize: 2}}, false, 1, 0, nil, t0.Add(20*time.Second)); err != nil {
+		t.Fatalf("R02d violation: split-batch fan sub-key merge with existing FNum failed: %v", err)
+	}
+	if _, hasF0Ac := col.fanMetas["F0Ac"]; !hasF0Ac {
+		t.Fatalf("R02d violation: split-batch discovery dropped F0Ac even though FNum already existed")
+	}
+	if _, hasFNum := col.fanMetas["FNum"]; !hasFNum {
+		t.Fatalf("R02d violation: split-batch discovery lost prior FNum")
+	}
+	if col.discoveryComplete {
+		t.Fatalf("R02d violation: split-batch incomplete fan discovery must stay discoveryComplete=false")
+	}
+
 	// 2. Complete full discovery with 3 entries + FNum -> marks complete.
 	fullEntries := []discoveredEntry{
 		{meta: KeyMeta{Key: "Tp01", DataType: "flt", DataSize: 4}},
 		{meta: KeyMeta{Key: "Tp02", DataType: "flt", DataSize: 4}},
 		{meta: KeyMeta{Key: "Tg0C", DataType: "flt", DataSize: 4}},
 	}
-	if err := col.applyDiscoveryResultLocked(fullEntries, fansOnly, false, 0, 0, t0.Add(20*time.Second)); err != nil {
+	if err := col.applyDiscoveryResultLocked(fullEntries, fansOnly, false, 0, 0, nil, t0.Add(20*time.Second)); err != nil {
 		t.Fatalf("full discovery failed: %v", err)
 	}
 	if !col.discoveryComplete || len(col.entries) != 3 {
@@ -239,7 +254,7 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 		{meta: KeyMeta{Key: "Tp03", DataType: "flt", DataSize: 4}},
 		{meta: KeyMeta{Key: "Tg0C", DataType: "flt", DataSize: 4}},
 	}
-	if err := col.applyDiscoveryResultLocked(partialDifferent, map[string]KeyMeta{}, false, 1, 0, t0.Add(time.Hour)); err != nil {
+	if err := col.applyDiscoveryResultLocked(partialDifferent, map[string]KeyMeta{}, false, 1, 0, nil, t0.Add(time.Hour)); err != nil {
 		t.Fatalf("degraded refresh error: %v", err)
 	}
 	if len(col.entries) != 4 {
@@ -253,7 +268,7 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 	}
 
 	// 4. Truncated scan MUST NOT be treated as complete (R02).
-	if err := col.applyDiscoveryResultLocked(partialDifferent, fansOnly, true, 0, 0, t0.Add(2*time.Hour)); err != nil {
+	if err := col.applyDiscoveryResultLocked(partialDifferent, fansOnly, true, 0, 0, nil, t0.Add(2*time.Hour)); err != nil {
 		t.Fatalf("truncated scan error: %v", err)
 	}
 	if col.discoveryComplete {
@@ -262,7 +277,7 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 
 	// 5. Empty inventory OR fan-subkey-only (F0Ac without FNum) MUST honor backoff AND return error (R02a).
 	emptyCol := NewCollector(false)
-	if err := emptyCol.applyDiscoveryResultLocked(nil, map[string]KeyMeta{"F0Ac": {Key: "F0Ac", DataType: "fpe2", DataSize: 2}}, false, 1, 0, t0); err == nil {
+	if err := emptyCol.applyDiscoveryResultLocked(nil, map[string]KeyMeta{"F0Ac": {Key: "F0Ac", DataType: "fpe2", DataSize: 2}}, false, 1, 0, nil, t0); err == nil {
 		t.Fatalf("R02a violation: fan-subkey-only discovery without FNum must return error")
 	}
 	if emptyCol.shouldRunDiscoveryLocked(t0.Add(5 * time.Second)) {
@@ -275,8 +290,9 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 		t.Fatalf("empty inventory should retry once backoff elapses")
 	}
 
-	// 6. R02b: Abnormal SMC metadata status (0x85), zero/oversized width, or scalar width mismatch
-	// (e.g. flt with size 1 or 33) counts as metaErr so known TB1T metadata is never overwritten.
+	// 6. R02b & R02e: Abnormal SMC metadata status (0x85), zero/oversized width, scalar width mismatch
+	// (flt with size 1 or 33), or known key switching to inapplicable scalar type (flag/1 or ui16/2)
+	// schedules short retry and sets skipRead so mismatched bytes are never decoded under old type.
 	if ok, mErr := classifyMetaReply(true, 0x84, "", 0, false); ok || mErr {
 		t.Fatalf("unknown key 0x84 should be normal absence: ok=%v mErr=%v", ok, mErr)
 	}
@@ -309,15 +325,37 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 		{meta: KeyMeta{Key: "TB1T", DataType: "flt", DataSize: 4}},
 		{meta: KeyMeta{Key: "Tp01", DataType: "flt", DataSize: 4}},
 	}
-	if err := colTB.applyDiscoveryResultLocked(initWithTB, fansOnly, false, 0, 0, t0); err != nil || !colTB.discoveryComplete {
+	if err := colTB.applyDiscoveryResultLocked(initWithTB, fansOnly, false, 0, 0, nil, t0); err != nil || !colTB.discoveryComplete {
 		t.Fatalf("initial TB1T discovery failed: err=%v complete=%v", err, colTB.discoveryComplete)
 	}
-	// Refresh where TB1T returned metaErr (metaErrors=1) and only Tp01 succeeded: TB1T MUST survive!
-	if err := colTB.applyDiscoveryResultLocked(initWithTB[1:], fansOnly, false, 0, 1, t0.Add(time.Hour)); err != nil {
+	// Refresh where TB1T switched to inapplicable type (flag/1 or ui16/2 -> metaErrors=1 + typeMismatchKeys["TB1T"]):
+	// TB1T identity MUST stay tracked with skipRead=true, discoveryComplete=false (15s retry, NOT 30m)!
+	mismatch := map[string]struct{}{"TB1T": {}}
+	if err := colTB.applyDiscoveryResultLocked(initWithTB[1:], fansOnly, false, 0, 1, mismatch, t0.Add(time.Hour)); err != nil {
 		t.Fatalf("meta-error refresh returned unexpected error: %v", err)
 	}
 	if colTB.discoveryComplete || len(colTB.entries) != 2 {
-		t.Fatalf("R02b violation: known TB1T lost or marked complete on metaErrors=1: complete=%v len=%d", colTB.discoveryComplete, len(colTB.entries))
+		t.Fatalf("R02b/R02e violation: known TB1T lost or marked complete on metaErrors=1: complete=%v len=%d", colTB.discoveryComplete, len(colTB.entries))
+	}
+	for _, e := range colTB.entries {
+		if e.meta.Key == "TB1T" && !e.skipRead {
+			t.Fatalf("R02e violation: mismatched known TB1T must set skipRead=true until re-verified")
+		}
+		if e.meta.Key == "Tp01" && e.skipRead {
+			t.Fatalf("healthy Tp01 should not have skipRead=true")
+		}
+	}
+	// Next short retry sees TB1T back as flt/4 -> skipRead clears and discoveryComplete recovers!
+	if err := colTB.applyDiscoveryResultLocked(initWithTB, fansOnly, false, 0, 0, nil, t0.Add(time.Hour+20*time.Second)); err != nil {
+		t.Fatalf("recovery discovery failed: %v", err)
+	}
+	if !colTB.discoveryComplete {
+		t.Fatalf("expected discoveryComplete=true after TB1T recovered")
+	}
+	for _, e := range colTB.entries {
+		if e.skipRead {
+			t.Fatalf("expected skipRead=false after TB1T recovered, got true for %s", e.meta.Key)
+		}
 	}
 
 	// 7. R02c: Union-merging two disjoint 8192-key truncated scans MUST stay capped at maxDiscoveredSMCKeys,
@@ -339,8 +377,8 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 		batchA[i] = discoveredEntry{meta: KeyMeta{Key: fmt.Sprintf("A%03d", i), DataType: "flt", DataSize: 4}}
 		batchB[i] = discoveredEntry{meta: KeyMeta{Key: fmt.Sprintf("B%03d", i), DataType: "flt", DataSize: 4}}
 	}
-	_ = colCap.applyDiscoveryResultLocked(batchA, fansA, true, 0, 0, t0)
-	_ = colCap.applyDiscoveryResultLocked(batchB, fansB, true, 0, 0, t0.Add(20*time.Second))
+	_ = colCap.applyDiscoveryResultLocked(batchA, fansA, true, 0, 0, nil, t0)
+	_ = colCap.applyDiscoveryResultLocked(batchB, fansB, true, 0, 0, nil, t0.Add(20*time.Second))
 	if len(colCap.entries) != maxDiscoveredSMCKeys || !colCap.truncated || colCap.discoveryComplete {
 		t.Fatalf("R02c violation: merged inventory must stay capped at %d with truncated=true, got len=%d trunc=%v complete=%v",
 			maxDiscoveredSMCKeys, len(colCap.entries), colCap.truncated, colCap.discoveryComplete)

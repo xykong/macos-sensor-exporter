@@ -33,8 +33,9 @@ const (
 )
 
 type discoveredEntry struct {
-	meta KeyMeta
-	spec KeySpec
+	meta     KeyMeta
+	spec     KeySpec
+	skipRead bool // true when a known key reported an inapplicable type and awaits short recheck
 }
 
 // Collector reads hardware sensors from AppleSMC using dynamic key discovery
@@ -81,6 +82,16 @@ func isConsumedFanKey(k string) bool {
 	default:
 		return false
 	}
+}
+
+// isValidFanKeyType checks whether the SMC data type is compatible with the consumer for k:
+// FNum/Ftst/F*Md/F*md are decoded via DecodeUint32; F*Ac/Mn/Mx/Tg are decoded via DecodeFloat64.
+func isValidFanKeyType(k, dataType string) bool {
+	t := NormalizeType(dataType)
+	if k == "FNum" || k == "Ftst" || (len(k) == 4 && (k[2:] == "Md" || k[2:] == "md")) {
+		return t == "ui8" || t == "ui16" || t == "ui32" || t == "flag"
+	}
+	return IsNumericType(t)
 }
 
 // classifyMetaReply separates valid decodable scalar metadata (ok=true), explicitly unsupported
@@ -159,8 +170,10 @@ func readRawBytes(conn C.io_connect_t, meta KeyMeta) ([]byte, bool) {
 }
 
 func (c *Collector) hasUsableInventoryLocked() bool {
-	if len(c.entries) > 0 {
-		return true
+	for _, e := range c.entries {
+		if !e.skipRead {
+			return true
+		}
 	}
 	_, hasFNum := c.fanMetas["FNum"]
 	return hasFNum
@@ -188,6 +201,7 @@ func (c *Collector) applyDiscoveryResultLocked(
 	truncated bool,
 	indexErrors int,
 	metaErrors int,
+	typeMismatchKeys map[string]struct{},
 	now time.Time,
 ) error {
 	// Keep only actually consumed fan keys (FNum, Ftst, F<0-9><Ac|Mn|Mx|Tg|Md|md>) so fanMetas
@@ -204,12 +218,18 @@ func (c *Collector) applyDiscoveryResultLocked(
 	_, newHasFNum := filteredFans["FNum"]
 
 	if len(newEntries) == 0 && !newHasFNum {
-		// Preserve any valid fan sub-keys into fanMetas only if a prior usable inventory exists;
-		// never treat fan sub-keys without FNum as a usable standalone inventory (R02a).
+		// Preserve any valid fan sub-keys into fanMetas when a prior usable inventory (e.g. FNum)
+		// already exists, while never treating fan sub-keys without FNum as standalone usable inventory.
 		c.discoveryComplete = false
 		c.scheduleIncompleteRetryLocked(now)
 		if !c.hasUsableInventoryLocked() {
 			return fmt.Errorf("AppleSMC discovery yielded 0 usable sensor keys or FNum (indexErrors=%d metaErrors=%d)", indexErrors, metaErrors)
+		}
+		if c.fanMetas == nil {
+			c.fanMetas = make(map[string]KeyMeta, len(filteredFans))
+		}
+		for k, v := range filteredFans {
+			c.fanMetas[k] = v
 		}
 		return nil
 	}
@@ -244,6 +264,10 @@ func (c *Collector) applyDiscoveryResultLocked(
 		priorOnly := make([]discoveredEntry, 0, len(c.entries))
 		for _, e := range c.entries {
 			if _, exists := recentByKey[e.meta.Key]; !exists {
+				if _, mismatch := typeMismatchKeys[e.meta.Key]; mismatch {
+					// Retain key identity for short recheck without decoding mismatched bytes under old type.
+					e.skipRead = true
+				}
 				priorOnly = append(priorOnly, e)
 			}
 		}
@@ -357,6 +381,7 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 	seen := make(map[string]struct{}, 256)
 	entries := make([]discoveredEntry, 0, 128)
 	fanMetas := make(map[string]KeyMeta, 32)
+	typeMismatchKeys := make(map[string]struct{})
 	indexErrors := 0
 	metaErrors := 0
 
@@ -385,6 +410,9 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 		_, isKnown := knownKeys[k]
 
 		// Only inspect metadata for candidate sensor prefixes (T, P, V, I) and consumed fan keys.
+		// If a previously verified known key reports an inapplicable scalar type (e.g. a known
+		// temperature key returning flag/ui16), record metaErrors so the refresh stays incomplete
+		// and schedules a short retry instead of dropping the key for 30 minutes (R02e).
 		switch k[0] {
 		case 'F':
 			if isConsumedFanKey(k) {
@@ -393,9 +421,13 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 					metaErrors++
 					continue
 				}
-				if ok {
-					fanMetas[k] = meta
+				if !ok || !isValidFanKeyType(k, meta.DataType) {
+					if isKnown {
+						metaErrors++
+					}
+					continue
 				}
+				fanMetas[k] = meta
 			}
 		case 'T', 'P', 'V', 'I':
 			meta, ok, mErr := readMeta(conn, k, isKnown)
@@ -404,15 +436,22 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 				continue
 			}
 			if !ok || !IsNumericType(meta.DataType) {
+				if isKnown {
+					metaErrors++
+					typeMismatchKeys[k] = struct{}{}
+				}
 				continue
 			}
 			if spec, matched := ClassifyKey(meta, fam, c.discoverAll); matched {
 				entries = append(entries, discoveredEntry{meta: meta, spec: spec})
+			} else if isKnown {
+				metaErrors++
+				typeMismatchKeys[k] = struct{}{}
 			}
 		}
 	}
 
-	return c.applyDiscoveryResultLocked(entries, fanMetas, truncated, indexErrors, metaErrors, now)
+	return c.applyDiscoveryResultLocked(entries, fanMetas, truncated, indexErrors, metaErrors, typeMismatchKeys, now)
 }
 
 // Collect opens AppleSMC once, reads all discovered sensors and fans, and closes cleanly.
@@ -454,6 +493,9 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	for _, e := range c.entries {
 		if ctx.Err() != nil {
 			return dropped, ctx.Err()
+		}
+		if e.skipRead {
+			continue
 		}
 		raw, ok := readRawBytes(conn, e.meta)
 		if !ok {

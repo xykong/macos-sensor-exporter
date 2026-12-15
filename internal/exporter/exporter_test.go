@@ -733,6 +733,40 @@ func TestV2IOReport64BitIDNoMixAndResetOverflowTruncated(t *testing.T) {
 	if strings.Contains(body, `macos_ioreport_power_watts{channel="cpu_energy",channel_id="1111111111111111"`) {
 		t.Errorf("R15 violation: duplicate entry leaked power (99W) onto first cpu_energy entry:\n%s", body)
 	}
+
+	// R12 HTTP diagnostic proof: failed IOReport returning OverflowCount=1 with Available=false
+	// MUST report collector_success=0, collector_truncated=1, AND preserve overflow diagnostic = 1!
+	fcOvfFail := &fakeCollector{
+		name: "ioreport",
+		fn: func(_ context.Context, snap *model.Snapshot) (uint64, error) {
+			snap.IOReport = model.IOReportData{
+				Available:     false,
+				OverflowCount: 1,
+			}
+			return 0, errors.New("no usable observations")
+		},
+	}
+	engOvf := NewEngine([]model.Collector{fcOvfFail}, 0, nil)
+	defer engOvf.Close()
+	hOvf, _, err := NewHTTPHandler(engOvf, ServerConfig{MetricsPath: "/metrics", MetricsMode: MetricsModeV2})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler overflow fail: %v", err)
+	}
+	recOvf := httptest.NewRecorder()
+	hOvf.ServeHTTP(recOvf, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if recOvf.Code != http.StatusOK {
+		t.Fatalf("v2 /metrics expected 200 with collector health gauges, got %d", recOvf.Code)
+	}
+	bodyOvf := recOvf.Body.String()
+	for _, want := range []string{
+		`macos_sensor_exporter_collector_success{collector="ioreport"} 0`,
+		`macos_sensor_exporter_collector_truncated{collector="ioreport"} 1`,
+		`macos_ioreport_energy_overflow_channels 1`,
+	} {
+		if !strings.Contains(bodyOvf, want) {
+			t.Errorf("R12 violation: missing %q on overflow-only failed IOReport scrape:\n%s", want, bodyOvf)
+		}
+	}
 }
 
 func TestCanceledWaiterDoesNotAbortSharedFlight(t *testing.T) {
