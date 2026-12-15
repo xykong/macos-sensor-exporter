@@ -2,6 +2,7 @@ package smc
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strings"
@@ -57,9 +58,21 @@ func NormalizeType(dataType string) string {
 	return strings.TrimRight(dataType, "\x00 ")
 }
 
-// DecodeFloat64 safely decodes raw AppleSMC bytes into float64 with strict length checks.
-// Unlike legacy implementations, signed fixed-point and ioft values preserve valid negative numbers
-// and never panic on malformed or truncated payloads.
+// SafeKeyLabel encodes a 4-byte SMC key into a reversible, guaranteed printable ASCII string.
+// Printable ASCII keys (0x20..0x7E) are returned unchanged; any key containing non-printable or
+// non-ASCII bytes is encoded as "0x<8-hex>" so Prometheus label validation can never fail.
+func SafeKeyLabel(rawKey string) string {
+	for i := range len(rawKey) {
+		b := rawKey[i]
+		if b < 0x20 || b > 0x7E {
+			return "0x" + hex.EncodeToString([]byte(rawKey))
+		}
+	}
+	return rawKey
+}
+
+// DecodeFloat64 safely decodes raw AppleSMC bytes into float64 with exact scalar width checks.
+// Both short and oversized payloads are rejected so misaligned SMC keys never produce garbage.
 func DecodeFloat64(dataType string, raw []byte) (float64, error) {
 	t := NormalizeType(dataType)
 	if len(raw) == 0 {
@@ -68,10 +81,10 @@ func DecodeFloat64(dataType string, raw []byte) (float64, error) {
 
 	switch t {
 	case "flt":
-		if len(raw) < 4 {
-			return 0, fmt.Errorf("short flt payload: got %d bytes, want >= 4", len(raw))
+		if len(raw) != 4 {
+			return 0, fmt.Errorf("invalid flt payload size: got %d bytes, want 4", len(raw))
 		}
-		v := float64(math.Float32frombits(binary.LittleEndian.Uint32(raw[:4])))
+		v := float64(math.Float32frombits(binary.LittleEndian.Uint32(raw)))
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return 0, fmt.Errorf("non-finite flt value")
 		}
@@ -79,47 +92,53 @@ func DecodeFloat64(dataType string, raw []byte) (float64, error) {
 
 	case "ioft":
 		// Apple Silicon ioft is a signed 48.16 fixed-point integer in little-endian.
-		if len(raw) < 8 {
-			return 0, fmt.Errorf("short ioft payload: got %d bytes, want >= 8", len(raw))
+		if len(raw) != 8 {
+			return 0, fmt.Errorf("invalid ioft payload size: got %d bytes, want 8", len(raw))
 		}
-		signed := int64(binary.LittleEndian.Uint64(raw[:8]))
+		signed := int64(binary.LittleEndian.Uint64(raw))
 		return float64(signed) / 65536.0, nil
 
 	case "ui8":
+		if len(raw) != 1 {
+			return 0, fmt.Errorf("invalid ui8 payload size: got %d bytes, want 1", len(raw))
+		}
 		return float64(raw[0]), nil
 	case "ui16":
-		if len(raw) < 2 {
-			return 0, fmt.Errorf("short ui16 payload: got %d bytes", len(raw))
+		if len(raw) != 2 {
+			return 0, fmt.Errorf("invalid ui16 payload size: got %d bytes, want 2", len(raw))
 		}
-		return float64(binary.BigEndian.Uint16(raw[:2])), nil
+		return float64(binary.BigEndian.Uint16(raw)), nil
 	case "ui32":
-		if len(raw) < 4 {
-			return 0, fmt.Errorf("short ui32 payload: got %d bytes", len(raw))
+		if len(raw) != 4 {
+			return 0, fmt.Errorf("invalid ui32 payload size: got %d bytes, want 4", len(raw))
 		}
-		return float64(binary.BigEndian.Uint32(raw[:4])), nil
+		return float64(binary.BigEndian.Uint32(raw)), nil
 
 	case "si8":
+		if len(raw) != 1 {
+			return 0, fmt.Errorf("invalid si8 payload size: got %d bytes, want 1", len(raw))
+		}
 		return float64(int8(raw[0])), nil
 	case "si16":
-		if len(raw) < 2 {
-			return 0, fmt.Errorf("short si16 payload: got %d bytes", len(raw))
+		if len(raw) != 2 {
+			return 0, fmt.Errorf("invalid si16 payload size: got %d bytes, want 2", len(raw))
 		}
-		return float64(int16(binary.BigEndian.Uint16(raw[:2]))), nil
+		return float64(int16(binary.BigEndian.Uint16(raw))), nil
 	case "si32":
-		if len(raw) < 4 {
-			return 0, fmt.Errorf("short si32 payload: got %d bytes", len(raw))
+		if len(raw) != 4 {
+			return 0, fmt.Errorf("invalid si32 payload size: got %d bytes, want 4", len(raw))
 		}
-		return float64(int32(binary.BigEndian.Uint32(raw[:4]))), nil
+		return float64(int32(binary.BigEndian.Uint32(raw))), nil
 
 	default:
 		spec, ok := fixedPointTypes[t]
 		if !ok {
 			return 0, fmt.Errorf("unsupported numeric SMC type %q", t)
 		}
-		if len(raw) < 2 {
-			return 0, fmt.Errorf("short %s payload: got %d bytes, want >= 2", t, len(raw))
+		if len(raw) != 2 {
+			return 0, fmt.Errorf("invalid %s payload size: got %d bytes, want 2", t, len(raw))
 		}
-		u := binary.BigEndian.Uint16(raw[:2])
+		u := binary.BigEndian.Uint16(raw)
 		if spec.Signed {
 			return float64(int16(u)) / spec.Divisor, nil
 		}
@@ -127,7 +146,7 @@ func DecodeFloat64(dataType string, raw []byte) (float64, error) {
 	}
 }
 
-// DecodeUint32 safely decodes unsigned integer SMC payloads (ui8/ui16/ui32/flag).
+// DecodeUint32 safely decodes unsigned integer SMC payloads (ui8/ui16/ui32/flag) with exact width checks.
 func DecodeUint32(dataType string, raw []byte) (uint32, error) {
 	t := NormalizeType(dataType)
 	if len(raw) == 0 {
@@ -135,17 +154,20 @@ func DecodeUint32(dataType string, raw []byte) (uint32, error) {
 	}
 	switch t {
 	case "ui8", "flag":
+		if len(raw) != 1 {
+			return 0, fmt.Errorf("invalid %s payload size: got %d bytes, want 1", t, len(raw))
+		}
 		return uint32(raw[0]), nil
 	case "ui16":
-		if len(raw) < 2 {
-			return 0, fmt.Errorf("short ui16 payload: got %d bytes", len(raw))
+		if len(raw) != 2 {
+			return 0, fmt.Errorf("invalid ui16 payload size: got %d bytes, want 2", len(raw))
 		}
-		return uint32(binary.BigEndian.Uint16(raw[:2])), nil
+		return uint32(binary.BigEndian.Uint16(raw)), nil
 	case "ui32":
-		if len(raw) < 4 {
-			return 0, fmt.Errorf("short ui32 payload: got %d bytes", len(raw))
+		if len(raw) != 4 {
+			return 0, fmt.Errorf("invalid ui32 payload size: got %d bytes, want 4", len(raw))
 		}
-		return binary.BigEndian.Uint32(raw[:4]), nil
+		return binary.BigEndian.Uint32(raw), nil
 	default:
 		return 0, fmt.Errorf("unsupported uint32 SMC type %q", t)
 	}

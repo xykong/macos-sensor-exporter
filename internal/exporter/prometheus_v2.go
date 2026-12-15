@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -20,11 +21,30 @@ const (
 	MetricsModeBoth   MetricsMode = "both"
 )
 
-// PrometheusCollector implements prometheus.Collector with static Descs (no DescribeByCollect),
-// strict deduplication (preventing /metrics HTTP 500 collisions), and 0-warning promlint compliance.
-type PrometheusCollector struct {
+// RegisterCollectors registers the appropriate Prometheus collector(s) on reg for mode.
+// Splitting the checked V2Collector and unchecked LegacyCollector satisfies
+// prometheus.NewPedanticRegistry() cleanly in v2, legacy, and both modes.
+func RegisterCollectors(reg prometheus.Registerer, engine *Engine, mode MetricsMode, build BuildInfo) error {
+	switch mode {
+	case MetricsModeV2:
+		return reg.Register(NewV2Collector(engine, build))
+	case MetricsModeLegacy:
+		return reg.Register(NewLegacyCollector(engine))
+	case MetricsModeBoth:
+		if err := reg.Register(NewV2Collector(engine, build)); err != nil {
+			return err
+		}
+		return reg.Register(NewLegacyCollector(engine))
+	default:
+		return fmt.Errorf("unsupported metrics mode %q", mode)
+	}
+}
+
+// V2Collector is a strictly checked Prometheus collector exposing the v2 metric schema
+// with static Descs (no DescribeByCollect), strict deduplication, panic-free metric creation,
+// and 0-warning promlint compliance.
+type V2Collector struct {
 	engine *Engine
-	mode   MetricsMode
 	build  BuildInfo
 
 	// Static v2 descriptors
@@ -70,24 +90,28 @@ type PrometheusCollector struct {
 	descNVMeUnsafeSD      *prometheus.Desc
 	descIOREnergyJoules   *prometheus.Desc
 	descIORPowerWatts     *prometheus.Desc
+	descIOROverflow       *prometheus.Desc
 	descIORUVWarnTotal    *prometheus.Desc
 	descIORUVWarnActive   *prometheus.Desc
 	descIORCLTMThrottled  *prometheus.Desc
+	descIORCLTMActive     *prometheus.Desc
 	descGUISessionActive  *prometheus.Desc
+	descGUISessionUser    *prometheus.Desc
 	descGUIOnConsole      *prometheus.Desc
 	descGUILoginDone      *prometheus.Desc
+	descScrapesTotal      *prometheus.Desc
 	descCollectorDuration *prometheus.Desc
 	descCollectorSuccess  *prometheus.Desc
 	descCollectorDropped  *prometheus.Desc
+	descCollectorTrunc    *prometheus.Desc
 	descSelfMachPorts     *prometheus.Desc
 	descSelfRSSBytes      *prometheus.Desc
 }
 
-// NewPrometheusCollector constructs a v2 Prometheus collector backed by Engine.
-func NewPrometheusCollector(engine *Engine, mode MetricsMode, build BuildInfo) *PrometheusCollector {
-	return &PrometheusCollector{
+// NewV2Collector constructs a checked v2 Prometheus collector backed by Engine.
+func NewV2Collector(engine *Engine, build BuildInfo) *V2Collector {
+	return &V2Collector{
 		engine: engine,
-		mode:   mode,
 		build:  build,
 
 		descBuildInfo: prometheus.NewDesc(
@@ -127,7 +151,7 @@ func NewPrometheusCollector(engine *Engine, mode MetricsMode, build BuildInfo) *
 		),
 		descFanCount: prometheus.NewDesc(
 			"macos_sensor_fans",
-			"Total number of detected cooling fans.",
+			"Total number of cooling fans reported by AppleSMC FNum.",
 			nil, nil,
 		),
 		descFanRPM: prometheus.NewDesc(
@@ -228,67 +252,67 @@ func NewPrometheusCollector(engine *Engine, mode MetricsMode, build BuildInfo) *
 		descStorageBytes: prometheus.NewDesc(
 			"macos_storage_io_bytes_total",
 			"Cumulative storage bytes transferred reported by IOBlockStorageDriver.",
-			[]string{"device", "model", "direction"}, nil,
+			[]string{"id", "device", "model", "direction"}, nil,
 		),
 		descStorageOps: prometheus.NewDesc(
 			"macos_storage_io_operations_total",
 			"Cumulative storage I/O operations reported by IOBlockStorageDriver.",
-			[]string{"device", "model", "direction"}, nil,
+			[]string{"id", "device", "model", "direction"}, nil,
 		),
 		descStorageErrors: prometheus.NewDesc(
 			"macos_storage_io_errors_total",
 			"Cumulative storage I/O errors reported by IOBlockStorageDriver.",
-			[]string{"device", "model", "direction"}, nil,
+			[]string{"id", "device", "model", "direction"}, nil,
 		),
 		descStorageRetries: prometheus.NewDesc(
 			"macos_storage_io_retries_total",
 			"Cumulative storage I/O retries reported by IOBlockStorageDriver.",
-			[]string{"device", "model", "direction"}, nil,
+			[]string{"id", "device", "model", "direction"}, nil,
 		),
 		descNVMeTemp: prometheus.NewDesc(
 			"macos_nvme_smart_temperature_celsius",
 			"NVMe composite controller temperature in degrees Celsius.",
-			[]string{"device", "model"}, nil,
+			[]string{"id", "device", "model"}, nil,
 		),
 		descNVMeSpare: prometheus.NewDesc(
 			"macos_nvme_smart_available_spare_ratio",
 			"NVMe remaining spare capacity ratio (0 to 1).",
-			[]string{"device", "model"}, nil,
+			[]string{"id", "device", "model"}, nil,
 		),
 		descNVMeSpareThresh: prometheus.NewDesc(
 			"macos_nvme_smart_available_spare_threshold_ratio",
 			"NVMe available spare warning threshold ratio (0 to 1).",
-			[]string{"device", "model"}, nil,
+			[]string{"id", "device", "model"}, nil,
 		),
 		descNVMeUsed: prometheus.NewDesc(
 			"macos_nvme_smart_percentage_used_ratio",
 			"NVMe vendor-estimated endurance used ratio (1.0 equals 100% rated wear).",
-			[]string{"device", "model"}, nil,
+			[]string{"id", "device", "model"}, nil,
 		),
 		descNVMeCritWarn: prometheus.NewDesc(
 			"macos_nvme_smart_critical_warning",
 			"NVMe SMART critical warning bitmask (0 means healthy).",
-			[]string{"device", "model"}, nil,
+			[]string{"id", "device", "model"}, nil,
 		),
 		descNVMeMediaErrors: prometheus.NewDesc(
 			"macos_nvme_smart_media_errors_total",
 			"Total NVMe media and data integrity errors.",
-			[]string{"device", "model"}, nil,
+			[]string{"id", "device", "model"}, nil,
 		),
 		descNVMeDataBytes: prometheus.NewDesc(
 			"macos_nvme_smart_data_bytes_total",
 			"Lifetime NVMe data bytes transferred from SMART counters.",
-			[]string{"device", "model", "direction"}, nil,
+			[]string{"id", "device", "model", "direction"}, nil,
 		),
 		descNVMePowerOnSec: prometheus.NewDesc(
 			"macos_nvme_smart_power_on_seconds_total",
 			"Cumulative NVMe power-on duration in seconds.",
-			[]string{"device", "model"}, nil,
+			[]string{"id", "device", "model"}, nil,
 		),
 		descNVMeUnsafeSD: prometheus.NewDesc(
 			"macos_nvme_smart_unsafe_shutdowns_total",
 			"Total NVMe unsafe shutdown events.",
-			[]string{"device", "model"}, nil,
+			[]string{"id", "device", "model"}, nil,
 		),
 		descIOREnergyJoules: prometheus.NewDesc(
 			"macos_ioreport_energy_joules_total",
@@ -299,6 +323,11 @@ func NewPrometheusCollector(engine *Engine, mode MetricsMode, build BuildInfo) *
 			"macos_ioreport_power_watts",
 			"Derived average power between consecutive scrapes from libIOReport Energy Model in watts.",
 			[]string{"subsystem", "channel"}, nil,
+		),
+		descIOROverflow: prometheus.NewDesc(
+			"macos_ioreport_energy_overflow_channels",
+			"Number of active libIOReport energy channels dropped due to buffer capacity in the latest scrape.",
+			nil, nil,
 		),
 		descIORUVWarnTotal: prometheus.NewDesc(
 			"macos_ioreport_uv_warn_instances_total",
@@ -311,23 +340,38 @@ func NewPrometheusCollector(engine *Engine, mode MetricsMode, build BuildInfo) *
 			nil, nil,
 		),
 		descIORCLTMThrottled: prometheus.NewDesc(
-			"macos_ioreport_gpu_cltm_throttled",
-			"Whether non-zero GPU CLTM thermal clamping residency has been observed (1) or not (0).",
+			"macos_ioreport_gpu_cltm_throttled_ticks_total",
+			"Cumulative GPU CLTM thermal clamping residency ticks across non-nominal clamp states.",
+			nil, nil,
+		),
+		descIORCLTMActive: prometheus.NewDesc(
+			"macos_ioreport_gpu_cltm_throttling_active",
+			"Whether GPU CLTM thermal clamping residency increased during the last scrape interval (1) or not (0).",
 			nil, nil,
 		),
 		descGUISessionActive: prometheus.NewDesc(
 			"macos_gui_session_active",
 			"Whether an interactive macOS console user desktop session is active (1) or logged out (0).",
-			[]string{"console_user"}, nil,
+			nil, nil,
+		),
+		descGUISessionUser: prometheus.NewDesc(
+			"macos_gui_session_user_info",
+			"Active macOS console user identity (opt-in via --gui-export-user).",
+			[]string{"console_user", "uid"}, nil,
 		),
 		descGUIOnConsole: prometheus.NewDesc(
 			"macos_gui_session_on_console",
-			"Whether the current process session is attached to the active console (1) or not (0).",
+			"Whether the exporter process session is attached to the active Quartz console (1) or not (0).",
 			nil, nil,
 		),
 		descGUILoginDone: prometheus.NewDesc(
 			"macos_gui_session_login_done",
-			"Whether the macOS GUI login sequence has completed (1) or not (0).",
+			"Whether the macOS Quartz GUI login sequence has completed (1) or not (0).",
+			nil, nil,
+		),
+		descScrapesTotal: prometheus.NewDesc(
+			"macos_sensor_exporter_scrapes_total",
+			"Total number of hardware snapshot acquisitions performed by the exporter engine.",
 			nil, nil,
 		),
 		descCollectorDuration: prometheus.NewDesc(
@@ -345,6 +389,11 @@ func NewPrometheusCollector(engine *Engine, mode MetricsMode, build BuildInfo) *
 			"Cumulative invalid or out-of-range readings dropped by plausibility guards.",
 			[]string{"collector"}, nil,
 		),
+		descCollectorTrunc: prometheus.NewDesc(
+			"macos_sensor_exporter_collector_truncated",
+			"Whether the collector reached its enumeration or buffer limit in the latest scrape (1) or not (0).",
+			[]string{"collector"}, nil,
+		),
 		descSelfMachPorts: prometheus.NewDesc(
 			"macos_sensor_exporter_self_mach_ports",
 			"Number of Mach ports currently allocated in the exporter process.",
@@ -359,10 +408,7 @@ func NewPrometheusCollector(engine *Engine, mode MetricsMode, build BuildInfo) *
 }
 
 // Describe sends all static v2 metric descriptors without invoking any hardware I/O.
-func (c *PrometheusCollector) Describe(ch chan<- *prometheus.Desc) {
-	if c.mode == MetricsModeLegacy {
-		return
-	}
+func (c *V2Collector) Describe(ch chan<- *prometheus.Desc) {
 	descs := []*prometheus.Desc{
 		c.descBuildInfo,
 		c.descHardwareInfo,
@@ -406,15 +452,20 @@ func (c *PrometheusCollector) Describe(ch chan<- *prometheus.Desc) {
 		c.descNVMeUnsafeSD,
 		c.descIOREnergyJoules,
 		c.descIORPowerWatts,
+		c.descIOROverflow,
 		c.descIORUVWarnTotal,
 		c.descIORUVWarnActive,
 		c.descIORCLTMThrottled,
+		c.descIORCLTMActive,
 		c.descGUISessionActive,
+		c.descGUISessionUser,
 		c.descGUIOnConsole,
 		c.descGUILoginDone,
+		c.descScrapesTotal,
 		c.descCollectorDuration,
 		c.descCollectorSuccess,
 		c.descCollectorDropped,
+		c.descCollectorTrunc,
 		c.descSelfMachPorts,
 		c.descSelfRSSBytes,
 	}
@@ -423,33 +474,51 @@ func (c *PrometheusCollector) Describe(ch chan<- *prometheus.Desc) {
 	}
 }
 
-// Collect scrapes all enabled collectors (coalesced via singleflight) and emits metrics.
-func (c *PrometheusCollector) Collect(ch chan<- prometheus.Metric) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// Collect scrapes all enabled collectors (coalesced via singleflight) and emits v2 metrics.
+func (c *V2Collector) Collect(ch chan<- prometheus.Metric) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
-	snap, drops := c.engine.CollectSnapshot(ctx)
-
-	if c.mode == MetricsModeV2 || c.mode == MetricsModeBoth {
-		c.emitV2(ch, snap, drops)
+	pub, err := c.engine.CollectSnapshot(ctx)
+	if err != nil {
+		ch <- prometheus.NewInvalidMetric(c.descScrapesTotal, err)
+		return
 	}
-	if c.mode == MetricsModeLegacy || c.mode == MetricsModeBoth {
-		emitLegacy(ch, snap)
-	}
+	c.emitV2(ch, pub)
 }
 
-func (c *PrometheusCollector) emitV2(ch chan<- prometheus.Metric, snap *model.Snapshot, drops map[string]uint64) {
+func sanitizeLabel(s string) string {
+	return strings.ToValidUTF8(s, "?")
+}
+
+func emitSafeConstMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc, vt prometheus.ValueType, val float64, labels ...string) {
+	clean := make([]string, len(labels))
+	for i, l := range labels {
+		clean[i] = sanitizeLabel(l)
+	}
+	m, err := prometheus.NewConstMetric(desc, vt, val, clean...)
+	if err != nil {
+		ch <- prometheus.NewInvalidMetric(desc, err)
+		return
+	}
+	ch <- m
+}
+
+func (c *V2Collector) emitV2(ch chan<- prometheus.Metric, pub *PublishedSnapshot) {
+	snap := pub.Snapshot
+	drops := pub.DroppedTotal
 	emitted := make(map[string]struct{}, 256)
 	emit := func(dedupKey string, desc *prometheus.Desc, vt prometheus.ValueType, val float64, labels ...string) {
 		if _, dup := emitted[dedupKey]; dup {
 			return
 		}
 		emitted[dedupKey] = struct{}{}
-		ch <- prometheus.MustNewConstMetric(desc, vt, val, labels...)
+		emitSafeConstMetric(ch, desc, vt, val, labels...)
 	}
 
-	// Build & Hardware info
+	// Build, Scrapes & Hardware info
 	emit("build", c.descBuildInfo, prometheus.GaugeValue, 1, c.build.Version, c.build.Commit, c.build.Date, c.build.GoVersion)
+	emit("scrapes", c.descScrapesTotal, prometheus.CounterValue, float64(pub.ScrapesTotal))
 	emit("hw", c.descHardwareInfo, prometheus.GaugeValue, 1,
 		snap.Hardware.Model, snap.Hardware.Chip, snap.Hardware.Family, snap.Hardware.Arch,
 		snap.Hardware.OSVersion, snap.Hardware.OSBuild)
@@ -479,24 +548,28 @@ func (c *PrometheusCollector) emitV2(ch chan<- prometheus.Metric, snap *model.Sn
 		emit(dk, desc, prometheus.GaugeValue, r.Value, r.Source, r.Group, r.Sensor, r.Key)
 	}
 
-	// Fans
-	if len(snap.Fans) > 0 {
+	// Fans: fan count is emitted independently of individual RPM read success.
+	if snap.HasFanCount {
+		emit("fan_count", c.descFanCount, prometheus.GaugeValue, float64(snap.FanCount))
+	} else if len(snap.Fans) > 0 {
 		emit("fan_count", c.descFanCount, prometheus.GaugeValue, float64(len(snap.Fans)))
-		for _, f := range snap.Fans {
-			fi := strconv.Itoa(f.Index)
+	}
+	for _, f := range snap.Fans {
+		fi := strconv.Itoa(f.Index)
+		if f.HasCurrent {
 			emit("fan_cur_"+fi, c.descFanRPM, prometheus.GaugeValue, f.CurrentRPM, fi, "current")
-			if f.HasMin {
-				emit("fan_min_"+fi, c.descFanRPM, prometheus.GaugeValue, f.MinRPM, fi, "min")
-			}
-			if f.HasMax {
-				emit("fan_max_"+fi, c.descFanRPM, prometheus.GaugeValue, f.MaxRPM, fi, "max")
-			}
-			if f.HasTarget {
-				emit("fan_tgt_"+fi, c.descFanRPM, prometheus.GaugeValue, f.TargetRPM, fi, "target")
-			}
-			if f.Mode != "" {
-				emit("fan_mode_"+fi, c.descFanMode, prometheus.GaugeValue, 1, fi, f.Mode)
-			}
+		}
+		if f.HasMin {
+			emit("fan_min_"+fi, c.descFanRPM, prometheus.GaugeValue, f.MinRPM, fi, "min")
+		}
+		if f.HasMax {
+			emit("fan_max_"+fi, c.descFanRPM, prometheus.GaugeValue, f.MaxRPM, fi, "max")
+		}
+		if f.HasTarget {
+			emit("fan_tgt_"+fi, c.descFanRPM, prometheus.GaugeValue, f.TargetRPM, fi, "target")
+		}
+		if f.Mode != "" {
+			emit("fan_mode_"+fi, c.descFanMode, prometheus.GaugeValue, 1, fi, f.Mode)
 		}
 	}
 	if snap.FanForce != nil {
@@ -509,46 +582,59 @@ func (c *PrometheusCollector) emitV2(ch chan<- prometheus.Metric, snap *model.Sn
 		emit("therm_info", c.descThermalInfo, prometheus.GaugeValue, 1, snap.Thermal.LevelName)
 	}
 
-	// GPUs
+	// GPUs (keyed by stable IORegistry entry ID to prevent counter splice on hot-plug)
 	for _, g := range snap.GPUs {
-		gi := strconv.Itoa(g.Index)
+		gid := g.ID
+		if gid == "" {
+			gid = strconv.Itoa(g.Index)
+		}
 		if g.HasDeviceUtilization {
-			emit("gpu_dev_"+gi, c.descGPUUtilRatio, prometheus.GaugeValue, g.DeviceUtilization, gi, g.Model, "device")
+			emit("gpu_dev_"+gid, c.descGPUUtilRatio, prometheus.GaugeValue, g.DeviceUtilization, gid, g.Model, "device")
 		}
 		if g.HasRendererUtil {
-			emit("gpu_ren_"+gi, c.descGPUUtilRatio, prometheus.GaugeValue, g.RendererUtilization, gi, g.Model, "renderer")
+			emit("gpu_ren_"+gid, c.descGPUUtilRatio, prometheus.GaugeValue, g.RendererUtilization, gid, g.Model, "renderer")
 		}
 		if g.HasTilerUtil {
-			emit("gpu_til_"+gi, c.descGPUUtilRatio, prometheus.GaugeValue, g.TilerUtilization, gi, g.Model, "tiler")
+			emit("gpu_til_"+gid, c.descGPUUtilRatio, prometheus.GaugeValue, g.TilerUtilization, gid, g.Model, "tiler")
 		}
 		if g.HasAllocatedMemory {
-			emit("gpu_mem_a_"+gi, c.descGPUMemBytes, prometheus.GaugeValue, g.AllocatedMemoryBytes, gi, g.Model, "allocated")
+			emit("gpu_mem_a_"+gid, c.descGPUMemBytes, prometheus.GaugeValue, g.AllocatedMemoryBytes, gid, g.Model, "allocated")
 		}
 		if g.HasInUseMemory {
-			emit("gpu_mem_u_"+gi, c.descGPUMemBytes, prometheus.GaugeValue, g.InUseMemoryBytes, gi, g.Model, "in_use")
+			emit("gpu_mem_u_"+gid, c.descGPUMemBytes, prometheus.GaugeValue, g.InUseMemoryBytes, gid, g.Model, "in_use")
 		}
 		if g.HasRecoveryCount {
-			emit("gpu_rec_"+gi, c.descGPURecoveries, prometheus.CounterValue, float64(g.RecoveryCount), gi, g.Model)
+			emit("gpu_rec_"+gid, c.descGPURecoveries, prometheus.CounterValue, float64(g.RecoveryCount), gid, g.Model)
 		}
 	}
 
-	// Battery (only emitted when a real battery is present)
+	// Battery (only emitted when present, with strict per-field validity)
 	if snap.Battery.Present {
 		b := snap.Battery
-		if b.HealthRatio > 0 {
+		if b.HasHealthRatio {
 			emit("bat_health", c.descBatteryHealth, prometheus.GaugeValue, b.HealthRatio)
 		}
-		emit("bat_charge", c.descBatteryCharge, prometheus.GaugeValue, b.ChargeRatio)
-		emit("bat_cycles", c.descBatteryCycles, prometheus.CounterValue, float64(b.CycleCount))
-		if b.DesignCycleCount > 0 {
+		if b.HasChargeRatio {
+			emit("bat_charge", c.descBatteryCharge, prometheus.GaugeValue, b.ChargeRatio)
+		}
+		if b.HasCycleCount {
+			emit("bat_cycles", c.descBatteryCycles, prometheus.CounterValue, float64(b.CycleCount))
+		}
+		if b.HasDesignCycleCount {
 			emit("bat_max_cycles", c.descBatteryMaxCycles, prometheus.GaugeValue, float64(b.DesignCycleCount))
 		}
 		if b.HasTemperature {
 			emit("bat_temp", c.descBatteryTemp, prometheus.GaugeValue, b.TemperatureCelsius)
 		}
-		emit("bat_power", c.descBatteryPower, prometheus.GaugeValue, b.PowerWatts)
-		emit("bat_ext", c.descBatteryExternal, prometheus.GaugeValue, boolToFloat(b.ExternalConnected))
-		emit("bat_chg", c.descBatteryCharging, prometheus.GaugeValue, boolToFloat(b.IsCharging))
+		if b.HasPower {
+			emit("bat_power", c.descBatteryPower, prometheus.GaugeValue, b.PowerWatts)
+		}
+		if b.HasExternalConnected {
+			emit("bat_ext", c.descBatteryExternal, prometheus.GaugeValue, boolToFloat(b.ExternalConnected))
+		}
+		if b.HasIsCharging {
+			emit("bat_chg", c.descBatteryCharging, prometheus.GaugeValue, boolToFloat(b.IsCharging))
+		}
 		if b.HasAdapter {
 			emit("adap_w", c.descAdapterWatts, prometheus.GaugeValue, b.AdapterWatts)
 			if b.AdapterVolts > 0 {
@@ -560,35 +646,58 @@ func (c *PrometheusCollector) emitV2(ch chan<- prometheus.Metric, snap *model.Sn
 		}
 	}
 
-	// Storage & NVMe SMART
+	// Storage & NVMe SMART (keyed by stable IORegistry ID + per-field validity)
 	for _, s := range snap.Storage {
-		dk := s.Device + "|" + s.Model
+		sid := s.ID
+		if sid == "" {
+			sid = s.Device
+		}
+		dk := sid + "|" + s.Device + "|" + s.Model
 		if s.HasIOStats {
-			emit("st_br_"+dk, c.descStorageBytes, prometheus.CounterValue, float64(s.BytesReadTotal), s.Device, s.Model, "read")
-			emit("st_bw_"+dk, c.descStorageBytes, prometheus.CounterValue, float64(s.BytesWrittenTotal), s.Device, s.Model, "write")
-			emit("st_or_"+dk, c.descStorageOps, prometheus.CounterValue, float64(s.OpsReadTotal), s.Device, s.Model, "read")
-			emit("st_ow_"+dk, c.descStorageOps, prometheus.CounterValue, float64(s.OpsWrittenTotal), s.Device, s.Model, "write")
-			emit("st_er_"+dk, c.descStorageErrors, prometheus.CounterValue, float64(s.ErrorsReadTotal), s.Device, s.Model, "read")
-			emit("st_ew_"+dk, c.descStorageErrors, prometheus.CounterValue, float64(s.ErrorsWrittenTotal), s.Device, s.Model, "write")
-			emit("st_rr_"+dk, c.descStorageRetries, prometheus.CounterValue, float64(s.RetriesReadTotal), s.Device, s.Model, "read")
-			emit("st_rw_"+dk, c.descStorageRetries, prometheus.CounterValue, float64(s.RetriesWrittenTotal), s.Device, s.Model, "write")
+			if s.HasBytesRead {
+				emit("st_br_"+dk, c.descStorageBytes, prometheus.CounterValue, float64(s.BytesReadTotal), sid, s.Device, s.Model, "read")
+			}
+			if s.HasBytesWritten {
+				emit("st_bw_"+dk, c.descStorageBytes, prometheus.CounterValue, float64(s.BytesWrittenTotal), sid, s.Device, s.Model, "write")
+			}
+			if s.HasOpsRead {
+				emit("st_or_"+dk, c.descStorageOps, prometheus.CounterValue, float64(s.OpsReadTotal), sid, s.Device, s.Model, "read")
+			}
+			if s.HasOpsWritten {
+				emit("st_ow_"+dk, c.descStorageOps, prometheus.CounterValue, float64(s.OpsWrittenTotal), sid, s.Device, s.Model, "write")
+			}
+			if s.HasErrorsRead {
+				emit("st_er_"+dk, c.descStorageErrors, prometheus.CounterValue, float64(s.ErrorsReadTotal), sid, s.Device, s.Model, "read")
+			}
+			if s.HasErrorsWritten {
+				emit("st_ew_"+dk, c.descStorageErrors, prometheus.CounterValue, float64(s.ErrorsWrittenTotal), sid, s.Device, s.Model, "write")
+			}
+			if s.HasRetriesRead {
+				emit("st_rr_"+dk, c.descStorageRetries, prometheus.CounterValue, float64(s.RetriesReadTotal), sid, s.Device, s.Model, "read")
+			}
+			if s.HasRetriesWritten {
+				emit("st_rw_"+dk, c.descStorageRetries, prometheus.CounterValue, float64(s.RetriesWrittenTotal), sid, s.Device, s.Model, "write")
+			}
 		}
 		if s.HasSMART {
-			emit("nv_t_"+dk, c.descNVMeTemp, prometheus.GaugeValue, s.TemperatureCelsius, s.Device, s.Model)
-			emit("nv_sp_"+dk, c.descNVMeSpare, prometheus.GaugeValue, s.AvailableSpareRatio, s.Device, s.Model)
-			emit("nv_st_"+dk, c.descNVMeSpareThresh, prometheus.GaugeValue, s.SpareThresholdRatio, s.Device, s.Model)
-			emit("nv_u_"+dk, c.descNVMeUsed, prometheus.GaugeValue, s.PercentageUsedRatio, s.Device, s.Model)
-			emit("nv_cw_"+dk, c.descNVMeCritWarn, prometheus.GaugeValue, float64(s.CriticalWarning), s.Device, s.Model)
-			emit("nv_me_"+dk, c.descNVMeMediaErrors, prometheus.CounterValue, float64(s.MediaErrorsTotal), s.Device, s.Model)
-			emit("nv_dr_"+dk, c.descNVMeDataBytes, prometheus.CounterValue, s.DataBytesReadTotal, s.Device, s.Model, "read")
-			emit("nv_dw_"+dk, c.descNVMeDataBytes, prometheus.CounterValue, s.DataBytesWrittenTotal, s.Device, s.Model, "write")
-			emit("nv_po_"+dk, c.descNVMePowerOnSec, prometheus.CounterValue, float64(s.PowerOnHoursTotal)*3600.0, s.Device, s.Model)
-			emit("nv_us_"+dk, c.descNVMeUnsafeSD, prometheus.CounterValue, float64(s.UnsafeShutdownsTotal), s.Device, s.Model)
+			if s.HasSMARTTemperature {
+				emit("nv_t_"+dk, c.descNVMeTemp, prometheus.GaugeValue, s.TemperatureCelsius, sid, s.Device, s.Model)
+			}
+			emit("nv_sp_"+dk, c.descNVMeSpare, prometheus.GaugeValue, s.AvailableSpareRatio, sid, s.Device, s.Model)
+			emit("nv_st_"+dk, c.descNVMeSpareThresh, prometheus.GaugeValue, s.SpareThresholdRatio, sid, s.Device, s.Model)
+			emit("nv_u_"+dk, c.descNVMeUsed, prometheus.GaugeValue, s.PercentageUsedRatio, sid, s.Device, s.Model)
+			emit("nv_cw_"+dk, c.descNVMeCritWarn, prometheus.GaugeValue, float64(s.CriticalWarning), sid, s.Device, s.Model)
+			emit("nv_me_"+dk, c.descNVMeMediaErrors, prometheus.CounterValue, s.MediaErrorsTotal, sid, s.Device, s.Model)
+			emit("nv_dr_"+dk, c.descNVMeDataBytes, prometheus.CounterValue, s.DataBytesReadTotal, sid, s.Device, s.Model, "read")
+			emit("nv_dw_"+dk, c.descNVMeDataBytes, prometheus.CounterValue, s.DataBytesWrittenTotal, sid, s.Device, s.Model, "write")
+			emit("nv_po_"+dk, c.descNVMePowerOnSec, prometheus.CounterValue, s.PowerOnHoursTotal*3600.0, sid, s.Device, s.Model)
+			emit("nv_us_"+dk, c.descNVMeUnsafeSD, prometheus.CounterValue, s.UnsafeShutdownsTotal, sid, s.Device, s.Model)
 		}
 	}
 
-	// Opt-in IOReport
+	// Opt-in IOReport (per-field throttle validity + interval CLTM + overflow count)
 	if snap.IOReport.Available {
+		emit("ior_ovf", c.descIOROverflow, prometheus.GaugeValue, float64(snap.IOReport.OverflowCount))
 		for _, chData := range snap.IOReport.Energy {
 			dk := chData.Subsystem + "|" + chData.Channel
 			emit("ior_e_"+dk, c.descIOREnergyJoules, prometheus.CounterValue, chData.EnergyJoules, chData.Subsystem, chData.Channel)
@@ -596,22 +705,32 @@ func (c *PrometheusCollector) emitV2(ch chan<- prometheus.Metric, snap *model.Sn
 				emit("ior_p_"+dk, c.descIORPowerWatts, prometheus.GaugeValue, chData.PowerWatts, chData.Subsystem, chData.Channel)
 			}
 		}
-		if snap.IOReport.Throttle.Available {
-			emit("ior_uv_t", c.descIORUVWarnTotal, prometheus.CounterValue, float64(snap.IOReport.Throttle.UVWarnInstances))
-			emit("ior_uv_a", c.descIORUVWarnActive, prometheus.GaugeValue, float64(snap.IOReport.Throttle.UVWarnActive))
-			emit("ior_cltm", c.descIORCLTMThrottled, prometheus.GaugeValue, boolToFloat(snap.IOReport.Throttle.CLTMNonZero))
+		th := snap.IOReport.Throttle
+		if th.HasUVWarnInstances {
+			emit("ior_uv_t", c.descIORUVWarnTotal, prometheus.CounterValue, float64(th.UVWarnInstances))
+		}
+		if th.HasUVWarnActive {
+			emit("ior_uv_a", c.descIORUVWarnActive, prometheus.GaugeValue, float64(th.UVWarnActive))
+		}
+		if th.HasCLTM {
+			emit("ior_cltm_ticks", c.descIORCLTMThrottled, prometheus.CounterValue, float64(th.CLTMThrottledTicks))
+		}
+		if th.HasCLTMInterval {
+			emit("ior_cltm_act", c.descIORCLTMActive, prometheus.GaugeValue, boolToFloat(th.CLTMIntervalActive))
 		}
 	}
 
-	// Opt-in GUI session
+	// Opt-in GUI session (omits Quartz flags when outside a GUI session; username is opt-in)
 	if snap.GUISession.Available {
-		user := snap.GUISession.ConsoleUser
-		if user == "" {
-			user = "none"
+		emit("gui_act", c.descGUISessionActive, prometheus.GaugeValue, boolToFloat(snap.GUISession.Active))
+		if snap.GUISession.ExportUser && snap.GUISession.HasConsoleUser {
+			emit("gui_usr", c.descGUISessionUser, prometheus.GaugeValue, 1,
+				snap.GUISession.ConsoleUser, strconv.FormatUint(uint64(snap.GUISession.ConsoleUID), 10))
 		}
-		emit("gui_act", c.descGUISessionActive, prometheus.GaugeValue, boolToFloat(snap.GUISession.Active), user)
-		emit("gui_con", c.descGUIOnConsole, prometheus.GaugeValue, boolToFloat(snap.GUISession.OnConsole))
-		emit("gui_log", c.descGUILoginDone, prometheus.GaugeValue, boolToFloat(snap.GUISession.LoginDone))
+		if snap.GUISession.HasCGSession {
+			emit("gui_con", c.descGUIOnConsole, prometheus.GaugeValue, boolToFloat(snap.GUISession.OnConsole))
+			emit("gui_log", c.descGUILoginDone, prometheus.GaugeValue, boolToFloat(snap.GUISession.LoginDone))
+		}
 	}
 
 	// Self-observability
@@ -619,6 +738,7 @@ func (c *PrometheusCollector) emitV2(ch chan<- prometheus.Metric, snap *model.Sn
 		emit("col_dur_"+st.Name, c.descCollectorDuration, prometheus.GaugeValue, st.Duration.Seconds(), st.Name)
 		emit("col_ok_"+st.Name, c.descCollectorSuccess, prometheus.GaugeValue, boolToFloat(st.Success), st.Name)
 		emit("col_drp_"+st.Name, c.descCollectorDropped, prometheus.CounterValue, float64(drops[st.Name]), st.Name)
+		emit("col_trc_"+st.Name, c.descCollectorTrunc, prometheus.GaugeValue, boolToFloat(st.Truncated), st.Name)
 	}
 	if snap.Self.Available {
 		emit("self_ports", c.descSelfMachPorts, prometheus.GaugeValue, float64(snap.Self.MachPortCount))

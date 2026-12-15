@@ -22,11 +22,22 @@ typedef struct {
     double   adapter_watts;
     double   adapter_volts;
     double   adapter_amps;
+
+    int      has_external_connected;
+    int      has_is_charging;
+    int      has_cycle_count;
+    int      has_design_cycle_count;
+    int      has_raw_max_cap;
+    int      has_design_cap;
+    int      has_current_cap;
     int      has_temp;
+    int      has_power;
     int      has_adapter;
 } mse_battery_t;
 
 int mse_battery_collect(mse_battery_t *out);
+int mse_battery_decode_pack_temp_c(int64_t raw_centi_c, double *out_celsius);
+int mse_battery_decode_parent_temp_c(int64_t raw_deci_k, double *out_celsius);
 
 #ifdef __cplusplus
 }

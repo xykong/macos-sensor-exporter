@@ -1,90 +1,94 @@
-#!/bin/bash
-# 
+#!/usr/bin/env bash
+#
 # macOS Sensor Exporter Installation Script
-# This script downloads and installs the precompiled binary without requiring build tools
+# Downloads the requested (or latest) precompiled GitHub release binary and
+# verifies its SHA256 digest against the release's checksums.txt before install.
+#
+# Usage:
+#   ./install.sh                  # installs latest GitHub release
+#   VERSION=2.0.0 ./install.sh    # installs specific release version
 #
 
-set -e
+set -euo pipefail
 
-VERSION="1.1.0"
-INSTALL_DIR="/usr/local/bin"
+REPO="xykong/macos-sensor-exporter"
+INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 BINARY_NAME="macos-sensor-exporter"
+VERSION="${VERSION:-latest}"
 
-# Detect architecture
-ARCH=$(uname -m)
-if [ "$ARCH" = "arm64" ]; then
-    DOWNLOAD_URL="https://github.com/xykong/macos-sensor-exporter/releases/download/v${VERSION}/macos-sensor-exporter_${VERSION}_Darwin_arm64.tar.gz"
-    SHA256="1160c195442373c60891ea342b02b3d363a33ed90016a151e8638942edf88c12"
-elif [ "$ARCH" = "x86_64" ]; then
-    DOWNLOAD_URL="https://github.com/xykong/macos-sensor-exporter/releases/download/v${VERSION}/macos-sensor-exporter_${VERSION}_Darwin_x86_64.tar.gz"
-    SHA256="8f4a4d09fb84c2c11c8868eb3911982e3d6642d16897fdfc3803ff38038b7103"
-else
-    echo "Error: Unsupported architecture: $ARCH"
+if ! command -v curl >/dev/null 2>&1; then
+    echo "Error: curl is required." >&2
     exit 1
 fi
+if ! command -v shasum >/dev/null 2>&1; then
+    echo "Error: shasum is required for mandatory SHA256 checksum verification." >&2
+    exit 1
+fi
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+    arm64)  ARCH_LABEL="arm64" ;;
+    x86_64) ARCH_LABEL="x86_64" ;;
+    *)
+        echo "Error: Unsupported architecture: $ARCH (macOS arm64/x86_64 only)" >&2
+        exit 1
+        ;;
+esac
+
+if [ "$VERSION" = "latest" ]; then
+    TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [ -z "$TAG" ]; then
+        echo "Error: failed to resolve latest release tag from GitHub API." >&2
+        exit 1
+    fi
+    VERSION="${TAG#v}"
+else
+    VERSION="${VERSION#v}"
+    TAG="v${VERSION}"
+fi
+
+ARCHIVE_NAME="${BINARY_NAME}_${VERSION}_Darwin_${ARCH_LABEL}.tar.gz"
+BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+DOWNLOAD_URL="${BASE_URL}/${ARCHIVE_NAME}"
+CHECKSUMS_URL="${BASE_URL}/checksums.txt"
 
 echo "macOS Sensor Exporter v${VERSION} Installation"
 echo "=============================================="
-echo "Architecture: $ARCH"
-echo "Download URL: $DOWNLOAD_URL"
+echo "Architecture: $ARCH ($ARCH_LABEL)"
+echo "Archive URL:  $DOWNLOAD_URL"
 echo ""
 
-# Create temp directory
-TEMP_DIR=$(mktemp -d)
-trap "rm -rf $TEMP_DIR" EXIT
-
-# Download
-echo "Downloading..."
+TEMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TEMP_DIR"' EXIT
 cd "$TEMP_DIR"
-if command -v curl &> /dev/null; then
-    curl -sL "$DOWNLOAD_URL" -o archive.tar.gz
-elif command -v wget &> /dev/null; then
-    wget -q "$DOWNLOAD_URL" -O archive.tar.gz
-else
-    echo "Error: Neither curl nor wget is available"
+
+echo "Downloading archive and checksums.txt..."
+curl -fsSL "$DOWNLOAD_URL" -o "$ARCHIVE_NAME"
+curl -fsSL "$CHECKSUMS_URL" -o checksums.txt
+
+echo "Verifying SHA256 checksum..."
+EXPECTED_LINE="$(grep -E "[[:space:]]${ARCHIVE_NAME}\$" checksums.txt | head -n 1 || true)"
+if [ -z "$EXPECTED_LINE" ]; then
+    echo "Error: ${ARCHIVE_NAME} not found in checksums.txt" >&2
     exit 1
 fi
+printf '%s\n' "$EXPECTED_LINE" | shasum -a 256 -c -
 
-# Verify checksum
-echo "Verifying checksum..."
-if command -v shasum &> /dev/null; then
-    echo "$SHA256  archive.tar.gz" | shasum -a 256 -c - || {
-        echo "Error: Checksum verification failed"
-        exit 1
-    }
-else
-    echo "Warning: shasum not available, skipping checksum verification"
-fi
-
-# Extract
 echo "Extracting..."
-tar -xzf archive.tar.gz
+tar -xzf "$ARCHIVE_NAME"
 
-# Install
-echo "Installing to $INSTALL_DIR..."
+echo "Installing to ${INSTALL_DIR}..."
 if [ -w "$INSTALL_DIR" ]; then
-    mv "$BINARY_NAME" "$INSTALL_DIR/"
-    chmod +x "$INSTALL_DIR/$BINARY_NAME"
+    install -m 0755 "$BINARY_NAME" "${INSTALL_DIR}/${BINARY_NAME}"
 else
-    echo "Need sudo permission to install to $INSTALL_DIR"
-    sudo mv "$BINARY_NAME" "$INSTALL_DIR/"
-    sudo chmod +x "$INSTALL_DIR/$BINARY_NAME"
+    echo "Need sudo permission to install to ${INSTALL_DIR}"
+    sudo install -m 0755 "$BINARY_NAME" "${INSTALL_DIR}/${BINARY_NAME}"
 fi
 
-# Verify installation
-if [ -x "$INSTALL_DIR/$BINARY_NAME" ]; then
-    echo ""
-    echo "✓ Installation successful!"
-    echo ""
-    echo "Usage:"
-    echo "  $BINARY_NAME start          # Start the exporter (default port: 9101)"
-    echo "  $BINARY_NAME show           # Show sensor information"
-    echo "  $BINARY_NAME show -o json   # Show sensor information in JSON format"
-    echo "  $BINARY_NAME --help         # Show help"
-    echo ""
-    echo "To uninstall:"
-    echo "  sudo rm $INSTALL_DIR/$BINARY_NAME"
-else
-    echo "Error: Installation failed"
-    exit 1
-fi
+echo ""
+echo "Installed: $("${INSTALL_DIR}/${BINARY_NAME}" --version)"
+echo "Usage:"
+echo "  $BINARY_NAME start          # Start the exporter (default port: 9101)"
+echo "  $BINARY_NAME show           # Show sensor information"
+echo "  $BINARY_NAME show -o json   # Show sensor information in JSON format"

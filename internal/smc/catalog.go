@@ -17,7 +17,7 @@ type KeyMeta struct {
 
 // KeySpec defines semantic metadata for a classified SMC sensor key.
 type KeySpec struct {
-	Key      string
+	Key      string // printable/reversible label-safe key representation
 	Category model.Category
 	Group    string
 	Sensor   string
@@ -67,8 +67,12 @@ var wellKnownIntelKeys = map[string]KeySpec{
 	"IC0C": {Key: "IC0C", Category: model.CategoryCurrent, Group: "cpu", Sensor: "cpu_core", Unit: model.UnitAmperes, LegacyID: "CPU Core"},
 }
 
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f')
+}
+
 // isSensorTempType checks whether an SMC type is a valid temperature representation.
-// Apple Silicon thermal sensors use flt or sp78; Intel uses sp78/flt/fp*.
+// Apple Silicon thermal sensors use flt or sp78; Intel uses sp78/flt/sp87/fp88.
 // Rejecting raw ui*/hex_/ch8* eliminates corrupt pseudo-temperature keys (e.g. 59701 °C).
 func isSensorTempType(dataType string, isAppleSilicon bool) bool {
 	t := NormalizeType(dataType)
@@ -78,7 +82,7 @@ func isSensorTempType(dataType string, isAppleSilicon bool) bool {
 	return t == "sp78" || t == "flt" || t == "sp87" || t == "fp88"
 }
 
-// isSensorPowerType checks valid numeric types for power/voltage/current rails.
+// isSensorRailType checks valid float/fixed-point numeric types for power/voltage/current rails.
 func isSensorRailType(dataType string) bool {
 	t := NormalizeType(dataType)
 	if t == "flt" || t == "ioft" {
@@ -109,38 +113,43 @@ func ClassifyKey(meta KeyMeta, fam platform.Family, discoverAll bool) (KeySpec, 
 
 func classifyAppleSiliconKey(meta KeyMeta, discoverAll bool) (KeySpec, bool) {
 	k := meta.Key
+	safeK := SafeKeyLabel(k)
+	lowerK := strings.ToLower(safeK)
 	dt := meta.DataType
 
-	// Temperatures on Apple Silicon: strictly flt or sp78
+	// Temperatures on Apple Silicon: strictly flt or sp78.
+	// Use neutral key-preserving identifiers for Tp*/Te*/Tc* rather than assuming
+	// performance/efficiency core tiers (which vary across M1..M5 Super/Perf/Eff topologies
+	// and can expose multiple sensors per core).
 	if k[0] == 'T' && isSensorTempType(dt, true) {
 		switch k[1] {
 		case 'p':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "cpu", Sensor: "cpu_pcore_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "CPU Performance Core " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "cpu", Sensor: "cpu_tp_" + lowerK, Unit: model.UnitCelsius, LegacyID: "CPU Thermal " + safeK}, true
 		case 'e':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "cpu", Sensor: "cpu_ecore_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "CPU Efficiency Core " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "cpu", Sensor: "cpu_te_" + lowerK, Unit: model.UnitCelsius, LegacyID: "CPU Thermal " + safeK}, true
 		case 'c':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "cpu", Sensor: "cpu_cluster_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "CPU Cluster " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "cpu", Sensor: "cpu_cluster_" + lowerK, Unit: model.UnitCelsius, LegacyID: "CPU Cluster " + safeK}, true
 		case 'g':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "gpu", Sensor: "gpu_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "GPU " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "gpu", Sensor: "gpu_" + lowerK, Unit: model.UnitCelsius, LegacyID: "GPU " + safeK}, true
 		case 'H', 'N':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "nand", Sensor: "nand_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "NAND " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "nand", Sensor: "nand_" + lowerK, Unit: model.UnitCelsius, LegacyID: "NAND " + safeK}, true
 		case 'B':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Battery " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Battery " + safeK}, true
 		case 'a', 'A':
 			// Apple Silicon Ta0* keys are SoC/ANE die sensors; TaL*/TaR*/TaT*/TA* are airflow/ambient.
 			if k[1] == 'a' && k[2] >= '0' && k[2] <= '9' {
-				return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "soc", Sensor: "soc_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "SoC " + k}, true
+				return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "soc", Sensor: "soc_" + lowerK, Unit: model.UnitCelsius, LegacyID: "SoC " + safeK}, true
 			}
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "ambient", Sensor: "ambient_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Airflow " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "ambient", Sensor: "ambient_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Airflow " + safeK}, true
 		case 'm', 'M':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "mainboard", Sensor: "mainboard_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Mainboard " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "mainboard", Sensor: "mainboard_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Mainboard " + safeK}, true
 		case 'I', 'T':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "thunderbolt", Sensor: "thunderbolt_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Thunderbolt " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "thunderbolt", Sensor: "thunderbolt_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Thunderbolt " + safeK}, true
 		case 'W':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "wireless", Sensor: "wireless_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Wireless " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "wireless", Sensor: "wireless_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Wireless " + safeK}, true
 		default:
 			if discoverAll {
-				return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "other", Sensor: "smc_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Temperature " + k}, true
+				return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "other", Sensor: "smc_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Temperature " + safeK}, true
 			}
 		}
 		return KeySpec{}, false
@@ -151,15 +160,15 @@ func classifyAppleSiliconKey(meta KeyMeta, discoverAll bool) (KeySpec, bool) {
 		switch k[0] {
 		case 'P':
 			if k[1] == 'H' || k[1] == 'D' || k[1] == 'S' || k[1] == 'C' || k[1] == 'G' || k[1] == 'M' || discoverAll {
-				return KeySpec{Key: k, Category: model.CategoryPower, Group: inferRailGroup(k), Sensor: "power_" + strings.ToLower(k), Unit: model.UnitWatts, LegacyID: "Power " + k}, true
+				return KeySpec{Key: safeK, Category: model.CategoryPower, Group: inferRailGroup(k), Sensor: "power_" + lowerK, Unit: model.UnitWatts, LegacyID: "Power " + safeK}, true
 			}
 		case 'V':
 			if k[1] == 'D' || k[1] == 'P' || k[1] == 'C' || k[1] == 'B' || discoverAll {
-				return KeySpec{Key: k, Category: model.CategoryVoltage, Group: inferRailGroup(k), Sensor: "voltage_" + strings.ToLower(k), Unit: model.UnitVolts, LegacyID: "Voltage " + k}, true
+				return KeySpec{Key: safeK, Category: model.CategoryVoltage, Group: inferRailGroup(k), Sensor: "voltage_" + lowerK, Unit: model.UnitVolts, LegacyID: "Voltage " + safeK}, true
 			}
 		case 'I':
 			if k[1] == 'D' || k[1] == 'B' || k[1] == 'C' || k[1] == 'M' || discoverAll {
-				return KeySpec{Key: k, Category: model.CategoryCurrent, Group: inferRailGroup(k), Sensor: "current_" + strings.ToLower(k), Unit: model.UnitAmperes, LegacyID: "Current " + k}, true
+				return KeySpec{Key: safeK, Category: model.CategoryCurrent, Group: inferRailGroup(k), Sensor: "current_" + lowerK, Unit: model.UnitAmperes, LegacyID: "Current " + safeK}, true
 			}
 		}
 	}
@@ -169,6 +178,8 @@ func classifyAppleSiliconKey(meta KeyMeta, discoverAll bool) (KeySpec, bool) {
 
 func classifyIntelKey(meta KeyMeta, discoverAll bool) (KeySpec, bool) {
 	k := meta.Key
+	safeK := SafeKeyLabel(k)
+	lowerK := strings.ToLower(safeK)
 	dt := meta.DataType
 
 	if spec, ok := wellKnownIntelKeys[k]; ok {
@@ -181,34 +192,34 @@ func classifyIntelKey(meta KeyMeta, discoverAll bool) (KeySpec, bool) {
 		return KeySpec{}, false
 	}
 
-	// Intel per-core CPU temperatures (TC1C..TC9C, TC0C)
-	if k[0] == 'T' && k[1] == 'C' && (k[3] == 'C' || k[3] == 'c') && isSensorTempType(dt, false) {
-		return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "cpu", Sensor: fmt.Sprintf("cpu_core_%s", strings.ToLower(k)), Unit: model.UnitCelsius, LegacyID: "CPU Core " + k}, true
+	// Intel per-core CPU temperatures strictly limited to hex core index (TC0C..TCFC).
+	if k[0] == 'T' && k[1] == 'C' && isHexDigit(k[2]) && (k[3] == 'C' || k[3] == 'c') && isSensorTempType(dt, false) {
+		return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "cpu", Sensor: fmt.Sprintf("cpu_core_%s", lowerK), Unit: model.UnitCelsius, LegacyID: "CPU Core " + safeK}, true
 	}
 
-	// Intel PCIe slot temperatures (Te0T..Te9T, Intel only!)
-	if k[0] == 'T' && k[1] == 'e' && (k[3] == 'T' || k[3] == 'S') && isSensorTempType(dt, false) {
-		return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "pcie", Sensor: "pcie_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "PCIe Slot " + k}, true
+	// Intel PCIe slot temperatures strictly limited to hex slot index (Te0T..TeFT / Te0S..TeFS).
+	if k[0] == 'T' && k[1] == 'e' && isHexDigit(k[2]) && (k[3] == 'T' || k[3] == 'S') && isSensorTempType(dt, false) {
+		return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "pcie", Sensor: "pcie_" + lowerK, Unit: model.UnitCelsius, LegacyID: "PCIe Slot " + safeK}, true
 	}
 
 	// Intel memory DIMM / heatsink / power supply temperatures
 	if k[0] == 'T' && isSensorTempType(dt, false) {
 		switch k[1] {
 		case 'M':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "memory", Sensor: "memory_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Memory " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "memory", Sensor: "memory_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Memory " + safeK}, true
 		case 'h':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "heatsink", Sensor: "heatsink_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Heatsink " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "heatsink", Sensor: "heatsink_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Heatsink " + safeK}, true
 		case 'p':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "power_supply", Sensor: "psu_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Power Supply " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "power_supply", Sensor: "psu_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Power Supply " + safeK}, true
 		case 'G':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "gpu", Sensor: "gpu_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "GPU " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "gpu", Sensor: "gpu_" + lowerK, Unit: model.UnitCelsius, LegacyID: "GPU " + safeK}, true
 		case 'H':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "nand", Sensor: "drive_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Drive " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "nand", Sensor: "drive_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Drive " + safeK}, true
 		case 'A':
-			return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "ambient", Sensor: "ambient_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Ambient " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "ambient", Sensor: "ambient_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Ambient " + safeK}, true
 		default:
 			if discoverAll {
-				return KeySpec{Key: k, Category: model.CategoryTemperature, Group: "other", Sensor: "smc_" + strings.ToLower(k), Unit: model.UnitCelsius, LegacyID: "Temperature " + k}, true
+				return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "other", Sensor: "smc_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Temperature " + safeK}, true
 			}
 		}
 	}
@@ -216,11 +227,11 @@ func classifyIntelKey(meta KeyMeta, discoverAll bool) (KeySpec, bool) {
 	if discoverAll && isSensorRailType(dt) {
 		switch k[0] {
 		case 'P':
-			return KeySpec{Key: k, Category: model.CategoryPower, Group: inferRailGroup(k), Sensor: "power_" + strings.ToLower(k), Unit: model.UnitWatts, LegacyID: "Power " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryPower, Group: inferRailGroup(k), Sensor: "power_" + lowerK, Unit: model.UnitWatts, LegacyID: "Power " + safeK}, true
 		case 'V':
-			return KeySpec{Key: k, Category: model.CategoryVoltage, Group: inferRailGroup(k), Sensor: "voltage_" + strings.ToLower(k), Unit: model.UnitVolts, LegacyID: "Voltage " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryVoltage, Group: inferRailGroup(k), Sensor: "voltage_" + lowerK, Unit: model.UnitVolts, LegacyID: "Voltage " + safeK}, true
 		case 'I':
-			return KeySpec{Key: k, Category: model.CategoryCurrent, Group: inferRailGroup(k), Sensor: "current_" + strings.ToLower(k), Unit: model.UnitAmperes, LegacyID: "Current " + k}, true
+			return KeySpec{Key: safeK, Category: model.CategoryCurrent, Group: inferRailGroup(k), Sensor: "current_" + lowerK, Unit: model.UnitAmperes, LegacyID: "Current " + safeK}, true
 		}
 	}
 

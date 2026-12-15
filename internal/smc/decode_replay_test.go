@@ -55,29 +55,66 @@ func TestDecodeFloat64ValidAndSignedTypes(t *testing.T) {
 	}
 }
 
-func TestDecodeFloat64ShortPayloadsNeverPanic(t *testing.T) {
-	badCases := []struct {
+func TestDecodeFloat64AndUint32RejectShortAndOversizedPayloads(t *testing.T) {
+	badFloatCases := []struct {
 		dataType string
 		raw      []byte
 	}{
 		{"flt", nil},
 		{"flt", []byte{1, 2, 3}},
+		{"flt", []byte{1, 2, 3, 4, 5}}, // oversized
 		{"ioft", []byte{1, 2, 3, 4, 5, 6, 7}},
+		{"ioft", []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}}, // oversized
 		{"sp78", []byte{0x10}},
+		{"sp78", []byte{0x10, 0x00, 0x00}}, // oversized
 		{"fpe2", []byte{}},
+		{"ui8", []byte{1, 2}}, // oversized
+		{"si8", []byte{1, 2}}, // oversized
 		{"ui16", []byte{0x01}},
+		{"ui16", []byte{0x01, 0x02, 0x03}}, // oversized
 		{"ui32", []byte{0x01, 0x02}},
+		{"ui32", []byte{0x01, 0x02, 0x03, 0x04, 0x05}}, // oversized
 		{"ch8*", []byte("abcd")},
 	}
-	for _, tc := range badCases {
+	for _, tc := range badFloatCases {
 		if _, err := DecodeFloat64(tc.dataType, tc.raw); err == nil {
 			t.Errorf("DecodeFloat64(%q, len=%d) expected error, got nil", tc.dataType, len(tc.raw))
 		}
 	}
+
+	badUintCases := []struct {
+		dataType string
+		raw      []byte
+	}{
+		{"ui8", []byte{}},
+		{"ui8", []byte{1, 2}},
+		{"flag", []byte{0, 1}},
+		{"ui16", []byte{1}},
+		{"ui16", []byte{1, 2, 3}},
+		{"ui32", []byte{1, 2, 3}},
+		{"ui32", []byte{1, 2, 3, 4, 5}},
+	}
+	for _, tc := range badUintCases {
+		if _, err := DecodeUint32(tc.dataType, tc.raw); err == nil {
+			t.Errorf("DecodeUint32(%q, len=%d) expected error, got nil", tc.dataType, len(tc.raw))
+		}
+	}
+}
+
+func TestSafeKeyLabelEncodesNonPrintableReversibly(t *testing.T) {
+	if got := SafeKeyLabel("Tp1i"); got != "Tp1i" {
+		t.Fatalf("expected printable ASCII preserved, got %q", got)
+	}
+	raw := string([]byte{0x54, 0xFF, 0x00, 0x41})
+	got := SafeKeyLabel(raw)
+	if got != "0x54ff0041" {
+		t.Fatalf("expected reversible hex encoding 0x54ff0041, got %q", got)
+	}
 }
 
 // TestGoldenReplayIntelPreventsCorruptTemp reproduces the real HE-MacPro (Intel Xeon)
-// bug where v1.x emitted 59,701 °C under cpu_efficiency_core and raw ui16/ioft keys.
+// bug where v1.x emitted 59,701 °C under cpu_efficiency_core and raw ui16/ioft keys,
+// and verifies strict hex-digit third-byte validation for TC?C and Te?T.
 func TestGoldenReplayIntelPreventsCorruptTemp(t *testing.T) {
 	fam := platform.DetectFamily("Intel(R) Xeon(R) W-3245 CPU @ 3.20GHz", "amd64")
 	if fam != platform.FamilyIntel {
@@ -91,11 +128,19 @@ func TestGoldenReplayIntelPreventsCorruptTemp(t *testing.T) {
 
 	// Te0T on Intel with sp78 must map to PCIe, NEVER cpu_efficiency_core.
 	spec, ok := ClassifyKey(KeyMeta{Key: "Te0T", DataType: "sp78", DataSize: 2}, fam, false)
-	if !ok {
-		t.Fatalf("expected Intel Te0T sp78 to classify")
+	if !ok || spec.Group != "pcie" {
+		t.Fatalf("expected Te0T on Intel to map to pcie, got ok=%v group=%s", ok, spec.Group)
 	}
-	if spec.Group != "pcie" {
-		t.Fatalf("expected Te0T on Intel to map to pcie, got %s", spec.Group)
+
+	// Arbitrary non-hex third byte must NOT match Intel per-core TC?C or PCIe Te?T.
+	if _, ok := ClassifyKey(KeyMeta{Key: "TCzC", DataType: "sp78", DataSize: 2}, fam, false); ok {
+		t.Errorf("TCzC must not match Intel per-core rule")
+	}
+	if _, ok := ClassifyKey(KeyMeta{Key: "TezT", DataType: "sp78", DataSize: 2}, fam, false); ok {
+		t.Errorf("TezT must not match Intel PCIe rule")
+	}
+	if spec, ok := ClassifyKey(KeyMeta{Key: "TCaC", DataType: "sp78", DataSize: 2}, fam, false); !ok || spec.Group != "cpu" {
+		t.Errorf("TCaC hex core index should match cpu, got ok=%v group=%s", ok, spec.Group)
 	}
 
 	// Plausibility guard must reject 59,701 °C, 4 °C, -127 °C, and NaN.
@@ -106,8 +151,8 @@ func TestGoldenReplayIntelPreventsCorruptTemp(t *testing.T) {
 	}
 }
 
-// TestGoldenReplayAppleSiliconM4M5 verifies M4/M5 family classification, SoC/Ambient
-// separation, and preservation of 0 RPM stopped fans.
+// TestGoldenReplayAppleSiliconM4M5 verifies M4/M5 neutral core classification,
+// SoC/Ambient separation, and preservation of 0 RPM stopped fans.
 func TestGoldenReplayAppleSiliconM4M5(t *testing.T) {
 	for _, tc := range []struct {
 		brand string
@@ -122,10 +167,14 @@ func TestGoldenReplayAppleSiliconM4M5(t *testing.T) {
 		}
 	}
 
-	// Apple Silicon Te0S is an E-core temp, NEVER PCIe.
-	spec, ok := ClassifyKey(KeyMeta{Key: "Te0S", DataType: "flt", DataSize: 4}, platform.FamilyM4, false)
-	if !ok || spec.Group != "cpu" {
-		t.Fatalf("expected Apple Silicon Te0S to map to cpu, got ok=%v group=%s", ok, spec.Group)
+	// Apple Silicon Tp*/Te* use neutral key-preserving identifiers rather than asserting core tier.
+	tpSpec, ok := ClassifyKey(KeyMeta{Key: "Tp1i", DataType: "flt", DataSize: 4}, platform.FamilyM5, false)
+	if !ok || tpSpec.Group != "cpu" || tpSpec.Sensor != "cpu_tp_tp1i" {
+		t.Fatalf("unexpected M5 Tp1i spec: ok=%v spec=%+v", ok, tpSpec)
+	}
+	teSpec, ok := ClassifyKey(KeyMeta{Key: "Te0S", DataType: "flt", DataSize: 4}, platform.FamilyM4, false)
+	if !ok || teSpec.Group != "cpu" || teSpec.Sensor != "cpu_te_te0s" {
+		t.Fatalf("unexpected M4 Te0S spec: ok=%v spec=%+v", ok, teSpec)
 	}
 
 	// M5 Max Ta00 is SoC/ANE die; TaLP is ambient/airflow.
@@ -141,5 +190,71 @@ func TestGoldenReplayAppleSiliconM4M5(t *testing.T) {
 	// Fan 0 RPM must pass validation (stopped fan is valid).
 	if ok, reason := model.ValidateReading(model.CategoryFan, 0.0); !ok {
 		t.Fatalf("fan 0 RPM must be accepted, got rejected (%s)", reason)
+	}
+}
+
+// TestFilterAppleSiliconGatedCPU replays all three edge cases from review #9:
+// 1. Hot CPU + exact 40.0 C battery/GPU/ambient + parked CPU core -> non-CPU preserved, parked CPU dropped.
+// 2. Genuine cool CPU cores around 40.0 C -> genuine 40.0 C core preserved.
+// 3. All CPU cores at 40.0 C -> ambiguous state preserved.
+func TestFilterAppleSiliconGatedCPU(t *testing.T) {
+	t.Run("preserves_non_cpu_40C_and_drops_parked_cpu", func(t *testing.T) {
+		in := []model.Reading{
+			{Category: model.CategoryTemperature, Group: "cpu", Key: "Tp01", Value: 51.0},
+			{Category: model.CategoryTemperature, Group: "cpu", Key: "Tp02", Value: 53.5},
+			{Category: model.CategoryTemperature, Group: "cpu", Key: "Tp05", Value: 40.0}, // parked
+			{Category: model.CategoryTemperature, Group: "battery", Key: "TB0T", Value: 40.0},
+			{Category: model.CategoryTemperature, Group: "gpu", Key: "Tg0C", Value: 40.0},
+			{Category: model.CategoryTemperature, Group: "ambient", Key: "TaLP", Value: 40.0},
+		}
+		out, dropped := FilterAppleSiliconGatedCPU(in, true)
+		if dropped != 1 {
+			t.Fatalf("expected exactly 1 parked CPU core dropped, got %d", dropped)
+		}
+		if len(out) != 5 {
+			t.Fatalf("expected 5 readings preserved (including battery/gpu/ambient 40 C), got %d", len(out))
+		}
+		for _, r := range out {
+			if r.Key == "Tp05" {
+				t.Errorf("parked CPU core Tp05 should have been filtered")
+			}
+		}
+	})
+
+	t.Run("preserves_genuine_cool_40C_cpu_core", func(t *testing.T) {
+		in := []model.Reading{
+			{Category: model.CategoryTemperature, Group: "cpu", Key: "Tp01", Value: 39.5},
+			{Category: model.CategoryTemperature, Group: "cpu", Key: "Tp02", Value: 40.0},
+			{Category: model.CategoryTemperature, Group: "cpu", Key: "Tp03", Value: 41.2},
+		}
+		out, dropped := FilterAppleSiliconGatedCPU(in, true)
+		if dropped != 0 || len(out) != 3 {
+			t.Fatalf("genuine cool 40 C core must be preserved, got len=%d dropped=%d", len(out), dropped)
+		}
+	})
+
+	t.Run("preserves_all_40C_ambiguous_state", func(t *testing.T) {
+		in := []model.Reading{
+			{Category: model.CategoryTemperature, Group: "cpu", Key: "Tp01", Value: 40.0},
+			{Category: model.CategoryTemperature, Group: "cpu", Key: "Tp02", Value: 40.0},
+		}
+		out, dropped := FilterAppleSiliconGatedCPU(in, true)
+		if dropped != 0 || len(out) != 2 {
+			t.Fatalf("ambiguous all-40 C state must be preserved, got len=%d dropped=%d", len(out), dropped)
+		}
+	})
+}
+
+func TestDecodeFanModeDocumentedOnly(t *testing.T) {
+	if m, ok := decodeFanMode(0); !ok || m != "auto" {
+		t.Fatalf("mode 0 => (%q, %v), want (auto, true)", m, ok)
+	}
+	if m, ok := decodeFanMode(1); !ok || m != "manual" {
+		t.Fatalf("mode 1 => (%q, %v), want (manual, true)", m, ok)
+	}
+	for _, unknown := range []uint32{2, 3, 255} {
+		if m, ok := decodeFanMode(unknown); ok || m != "" {
+			t.Errorf("mode %d => (%q, %v), want ('', false)", unknown, m, ok)
+		}
 	}
 }

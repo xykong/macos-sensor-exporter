@@ -10,6 +10,7 @@ extern "C" {
 #define MSE_MAX_GPUS 8
 
 typedef struct {
+    uint64_t registry_id;
     char     model[128];
     double   device_util_pct;
     double   renderer_util_pct;
@@ -25,7 +26,11 @@ typedef struct {
     int      has_recovery_count;
 } mse_gpu_entry_t;
 
-int mse_gpu_collect(mse_gpu_entry_t out[MSE_MAX_GPUS]);
+int mse_gpu_collect(mse_gpu_entry_t out[MSE_MAX_GPUS], int *out_truncated);
+
+/* Exercises the exact bounded enumeration loop against N synthetic services to verify
+ * 1:1 acquisition/release balance and truncation signaling at capacity+1. */
+int mse_gpu_selftest_bounded_enum(int total_services, int *out_acquired, int *out_released, int *out_truncated);
 
 #ifdef __cplusplus
 }

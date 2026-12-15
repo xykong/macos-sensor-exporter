@@ -1,5 +1,6 @@
 #include "ioreport_darwin.h"
 
+#include <ctype.h>
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,56 @@ struct mse_ioreport_handle {
     mse_ior_sub_t          gpu_sub;
     CFMutableDictionaryRef gpu_ch;
 };
+
+static int mse_ior_copy_cfstr(CFStringRef str, char *dst, size_t dst_size) {
+    if (str == NULL || dst == NULL || dst_size < 2) {
+        return 0;
+    }
+    CFIndex len = CFStringGetLength(str);
+    CFIndex used = 0;
+    CFStringGetBytes(
+        str,
+        CFRangeMake(0, len),
+        kCFStringEncodingUTF8,
+        '?',
+        false,
+        (UInt8 *)dst,
+        (CFIndex)(dst_size - 1),
+        &used
+    );
+    if (used < 0 || (size_t)used >= dst_size) {
+        used = 0;
+    }
+    dst[used] = '\0';
+    return used > 0;
+}
+
+static int mse_str_contains_ci(const char *haystack, const char *needle) {
+    if (haystack == NULL || needle == NULL || needle[0] == '\0') {
+        return 0;
+    }
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p != '\0'; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0' &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int mse_ior_is_aggregate_channel(const char *ch) {
+    return mse_str_contains_ci(ch, "gpu") ||
+           mse_str_contains_ci(ch, "ane") ||
+           mse_str_contains_ci(ch, "dram") ||
+           mse_str_contains_ci(ch, "cpu energy") ||
+           mse_str_contains_ci(ch, "package") ||
+           mse_str_contains_ci(ch, "soc");
+}
 
 static void mse_ior_init_group(
     mse_ioreport_handle_t *h,
@@ -142,19 +193,67 @@ static double mse_unit_to_joules(int64_t raw, const char *unit) {
     return 0.0;
 }
 
+int mse_ioreport_append_energy_record(
+    mse_ioreport_snapshot_t *out,
+    int *non_agg_used,
+    const char *subgroup,
+    const char *channel,
+    const char *unit,
+    int64_t raw
+) {
+    if (out == NULL || non_agg_used == NULL || channel == NULL || unit == NULL) {
+        return 0;
+    }
+    if (strcmp(unit, "nJ") != 0 && strcmp(unit, "uJ") != 0 &&
+        strcmp(unit, "mJ") != 0 && strcmp(unit, "J") != 0) {
+        return 0;
+    }
+    /* Filter frozen/zero channels BEFORE consuming buffer capacity so
+     * nonzero subsystems (e.g. GPU Energy) are never crowded out. */
+    if (raw <= 0) {
+        return 0;
+    }
+
+    const int non_agg_limit = MSE_MAX_IOREPORT_ENERGY - MSE_IOREPORT_RESERVED_AGG;
+    int is_agg = mse_ior_is_aggregate_channel(channel);
+    if (out->energy_count >= MSE_MAX_IOREPORT_ENERGY ||
+        (!is_agg && *non_agg_used >= non_agg_limit)) {
+        out->energy_overflow++;
+        return 0;
+    }
+
+    mse_ioreport_energy_t *dst = &out->energy[out->energy_count++];
+    if (!is_agg) {
+        (*non_agg_used)++;
+    }
+    memset(dst, 0, sizeof(*dst));
+    if (subgroup != NULL) {
+        strncpy(dst->subgroup, subgroup, sizeof(dst->subgroup) - 1);
+    }
+    strncpy(dst->channel, channel, sizeof(dst->channel) - 1);
+    strncpy(dst->unit, unit, sizeof(dst->unit) - 1);
+    dst->raw_value = raw;
+    dst->value_joules = mse_unit_to_joules(raw, unit);
+    return 1;
+}
+
 int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out) {
     if (h == NULL || out == NULL) {
         return -1;
     }
     memset(out, 0, sizeof(*out));
 
+    int any_sample_ok = 0;
+
     if (h->energy_sub != NULL && h->energy_ch != NULL) {
+        out->energy_subscribed = 1;
         CFDictionaryRef sample = h->create_samples(h->energy_sub, h->energy_ch, NULL);
         if (sample != NULL) {
+            out->energy_sample_ok = 1;
+            any_sample_ok = 1;
+            __block int non_agg_used = 0;
+
             h->iterate(sample, ^int(CFDictionaryRef item) {
-                if (out->energy_count >= MSE_MAX_IOREPORT_ENERGY) {
-                    return 0;
-                }
                 if (h->get_fmt(item) != 1) {
                     return 0;
                 }
@@ -165,21 +264,19 @@ int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out) 
                 }
                 char nbuf[96] = {0};
                 char ubuf[32] = {0};
-                CFStringGetCString(nm, nbuf, sizeof(nbuf), kCFStringEncodingUTF8);
-                CFStringGetCString(un, ubuf, sizeof(ubuf), kCFStringEncodingUTF8);
-                if (strcmp(ubuf, "nJ") != 0 && strcmp(ubuf, "uJ") != 0 &&
-                    strcmp(ubuf, "mJ") != 0 && strcmp(ubuf, "J") != 0) {
+                if (!mse_ior_copy_cfstr(nm, nbuf, sizeof(nbuf)) ||
+                    !mse_ior_copy_cfstr(un, ubuf, sizeof(ubuf))) {
                     return 0;
                 }
                 int64_t raw = h->get_simple(item, 0);
-                if (raw < 0) {
-                    return 0;
+                char sbuf[64] = {0};
+                if (h->get_subgroup != NULL) {
+                    CFStringRef sg = h->get_subgroup(item);
+                    if (sg != NULL) {
+                        mse_ior_copy_cfstr(sg, sbuf, sizeof(sbuf));
+                    }
                 }
-                mse_ioreport_energy_t *dst = &out->energy[out->energy_count++];
-                strncpy(dst->channel, nbuf, sizeof(dst->channel) - 1);
-                strncpy(dst->unit, ubuf, sizeof(dst->unit) - 1);
-                dst->raw_value = raw;
-                dst->value_joules = mse_unit_to_joules(raw, ubuf);
+                mse_ioreport_append_energy_record(out, &non_agg_used, sbuf, nbuf, ubuf, raw);
                 return 0;
             });
             CFRelease(sample);
@@ -187,33 +284,46 @@ int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out) 
     }
 
     if (h->gpu_sub != NULL && h->gpu_ch != NULL && h->get_subgroup != NULL) {
+        out->gpu_subscribed = 1;
         CFDictionaryRef sample = h->create_samples(h->gpu_sub, h->gpu_ch, NULL);
         if (sample != NULL) {
-            out->has_throttle = 1;
+            out->gpu_sample_ok = 1;
+            any_sample_ok = 1;
             h->iterate(sample, ^int(CFDictionaryRef item) {
                 CFStringRef nm = h->get_name(item);
                 CFStringRef sg = h->get_subgroup(item);
                 char nbuf[96] = {0};
                 char sbuf[96] = {0};
-                if (nm != NULL) CFStringGetCString(nm, nbuf, sizeof(nbuf), kCFStringEncodingUTF8);
-                if (sg != NULL) CFStringGetCString(sg, sbuf, sizeof(sbuf), kCFStringEncodingUTF8);
+                if (nm != NULL) mse_ior_copy_cfstr(nm, nbuf, sizeof(nbuf));
+                if (sg != NULL) mse_ior_copy_cfstr(sg, sbuf, sizeof(sbuf));
 
                 int32_t fmt = h->get_fmt(item);
                 if (fmt == 1 && strcmp(sbuf, "UV Warn State") == 0) {
                     int64_t v = h->get_simple(item, 0);
                     if (v >= 0) {
-                        if (strcmp(nbuf, "UVWarn Instances") == 0) out->uv_warn_instances = (uint64_t)v;
-                        if (strcmp(nbuf, "UVWarn Active") == 0)    out->uv_warn_active = (uint64_t)v;
+                        if (strcmp(nbuf, "UVWarn Instances") == 0) {
+                            out->uv_warn_instances = (uint64_t)v;
+                            out->has_uv_warn_instances = 1;
+                        }
+                        if (strcmp(nbuf, "UVWarn Active") == 0) {
+                            out->uv_warn_active = (uint64_t)v;
+                            out->has_uv_warn_active = 1;
+                        }
                     }
                 } else if (fmt == 2 && strcmp(nbuf, "GPU_CLTM") == 0 && h->get_state_cnt && h->get_residency) {
                     int32_t cnt = h->get_state_cnt(item);
-                    out->cltm_states_count = (int)cnt;
-                    /* State index 0 is unthrottled nominal; indices >= 1 represent CLTM thermal clamp levels. */
-                    for (int32_t i = 1; i < cnt; i++) {
-                        if (h->get_residency(item, i) > 0) {
-                            out->cltm_non_zero = 1;
-                            break;
+                    if (cnt > 0) {
+                        out->has_cltm = 1;
+                        out->cltm_states_count = (int)cnt;
+                        uint64_t ticks = 0;
+                        /* State index 0 is unthrottled nominal; indices >= 1 are CLTM clamp levels. */
+                        for (int32_t i = 1; i < cnt; i++) {
+                            int64_t res = h->get_residency(item, i);
+                            if (res > 0) {
+                                ticks += (uint64_t)res;
+                            }
                         }
+                        out->cltm_throttled_ticks = ticks;
                     }
                 }
                 return 0;
@@ -222,5 +332,10 @@ int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out) 
         }
     }
 
+    if (!any_sample_ok ||
+        (out->energy_subscribed && !out->energy_sample_ok) ||
+        (out->gpu_subscribed && !out->gpu_sample_ok)) {
+        return -1;
+    }
     return 0;
 }

@@ -1,12 +1,12 @@
 BINARY := macos-sensor-exporter
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null | sed 's/^v//' || echo dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)
 
-.PHONY: all build build-all test race vet lint analyze licenses soak clean
+.PHONY: all build build-all test race vet lint analyze licenses tidy-check soak clean
 
-all: analyze licenses vet test build
+all: tidy-check analyze licenses vet test build
 
 build:
 	CGO_ENABLED=1 go build -trimpath -ldflags "$(LDFLAGS)" -o $(BINARY) .
@@ -22,10 +22,14 @@ race:
 	go test -race -count=1 -v ./...
 
 vet:
-	go vet ./...
+	CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go vet ./...
+	CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go vet ./...
 
 lint:
 	golangci-lint run ./...
+
+tidy-check:
+	go mod tidy -diff
 
 analyze:
 	bash scripts/analyze_cgo.sh

@@ -22,6 +22,10 @@ import (
 const (
 	maxDiscoveredSMCKeys = 8192
 	maxFans              = 16
+	// Minimum active CPU temperature margin above 40.0 C before treating exact 40.0 C
+	// on Apple Silicon CPU Tp*/Te* keys as a power-gated sentinel.
+	gatedCPUMinActiveTemp = 45.0
+	gatedCPUMinActiveCnt  = 2
 )
 
 type discoveredEntry struct {
@@ -29,15 +33,18 @@ type discoveredEntry struct {
 	spec KeySpec
 }
 
-// Collector reads hardware sensors from AppleSMC using one-time dynamic key discovery
-// and a single open/close per scrape. Never calls os.Exit on transient errors.
+// Collector reads hardware sensors from AppleSMC using dynamic key discovery
+// and a single open/close per scrape. Retries transient discovery failures and
+// invalidates stale inventories after repeated read failures.
 type Collector struct {
 	discoverAll bool
 
-	mu         sync.Mutex
-	discovered bool
-	entries    []discoveredEntry
-	fanMetas   map[string]KeyMeta
+	mu                   sync.Mutex
+	discovered           bool
+	truncated            bool
+	consecutiveReadFails int
+	entries              []discoveredEntry
+	fanMetas             map[string]KeyMeta
 }
 
 // NewCollector creates a clean-room AppleSMC collector.
@@ -82,25 +89,33 @@ func readRawBytes(conn C.io_connect_t, meta KeyMeta) ([]byte, bool) {
 	}
 	var cval C.mse_smc_value_t
 	kr := C.mse_smc_read_bytes(conn, &ckey[0], C.uint32_t(meta.DataSize), &cval)
-	if kr != C.KERN_SUCCESS || cval.smc_result != 0 || cval.data_size == 0 {
+	if kr != C.KERN_SUCCESS || cval.smc_result != 0 || cval.data_size != C.uint32_t(meta.DataSize) {
 		return nil, false
 	}
 	return C.GoBytes(unsafe.Pointer(&cval.bytes[0]), C.int(cval.data_size)), true
 }
 
-func (c *Collector) ensureDiscovered(conn C.io_connect_t, fam platform.Family) error {
+func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, fam platform.Family) error {
 	if c.discovered {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	var keyCount C.uint32_t
 	if kr := C.mse_smc_read_key_count(conn, &keyCount); kr != C.KERN_SUCCESS {
 		return fmt.Errorf("failed to read SMC #KEY count (kr=0x%x)", uint32(kr))
 	}
+	if keyCount == 0 {
+		return fmt.Errorf("AppleSMC reported 0 keys; retrying on next scrape")
+	}
 
 	total := int(keyCount)
+	truncated := false
 	if total > maxDiscoveredSMCKeys {
 		total = maxDiscoveredSMCKeys
+		truncated = true
 	}
 
 	seen := make(map[string]struct{}, 256)
@@ -108,11 +123,16 @@ func (c *Collector) ensureDiscovered(conn C.io_connect_t, fam platform.Family) e
 	fanMetas := make(map[string]KeyMeta, 32)
 
 	for i := range total {
+		if i&0x3F == 0 && ctx.Err() != nil {
+			// Do not latch partial discovery on cancellation.
+			return ctx.Err()
+		}
 		var keyBuf [5]C.char
 		if kr := C.mse_smc_read_key_at_index(conn, C.uint32_t(i), &keyBuf[0]); kr != C.KERN_SUCCESS {
 			continue
 		}
-		k := C.GoString(&keyBuf[0])
+		// Copy exact 4 bytes rather than stopping at embedded NULs.
+		k := string(C.GoBytes(unsafe.Pointer(&keyBuf[0]), 4))
 		if len(k) != 4 {
 			continue
 		}
@@ -140,12 +160,21 @@ func (c *Collector) ensureDiscovered(conn C.io_connect_t, fam platform.Family) e
 		}
 	}
 
+	if len(entries) == 0 && len(fanMetas) == 0 {
+		// Never latch an empty inventory permanently; keep any prior good inventory intact.
+		if len(c.entries) == 0 && len(c.fanMetas) == 0 {
+			return fmt.Errorf("AppleSMC discovery yielded 0 usable sensor keys")
+		}
+		return nil
+	}
+
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].meta.Key < entries[j].meta.Key
 	})
 
 	c.entries = entries
 	c.fanMetas = fanMetas
+	c.truncated = truncated
 	c.discovered = true
 	return nil
 }
@@ -155,6 +184,10 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
 	var conn C.io_connect_t
 	if kr := C.mse_smc_open(&conn); kr != C.KERN_SUCCESS {
 		return 0, fmt.Errorf("failed to open AppleSMC (kr=0x%x)", uint32(kr))
@@ -162,19 +195,21 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	defer C.mse_smc_close(conn)
 
 	fam := platform.Family(snap.Hardware.Family)
-	if err := c.ensureDiscovered(conn, fam); err != nil {
+	if err := c.ensureDiscovered(ctx, conn, fam); err != nil {
 		return 0, err
+	}
+	if c.truncated {
+		snap.SMCTrunc = true
 	}
 
 	var dropped uint64
 
-	// 1. Collect fans (always preserving 0 RPM current speed when fan is stopped).
+	// 1. Collect fans with independent fan count and per-field validity.
 	c.collectFans(conn, snap, &dropped)
 
 	// 2. Collect discovered temperature/power/voltage/current keys.
-	// Track gated 40.0 C readings on Apple Silicon CPU cores to avoid polluting active readings.
-	var cpuActiveTemps int
-	tempReadings := make([]model.Reading, 0, len(c.entries))
+	rawReadings := make([]model.Reading, 0, len(c.entries))
+	readSuccesses := 0
 
 	for _, e := range c.entries {
 		if ctx.Err() != nil {
@@ -184,6 +219,8 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		if !ok {
 			continue
 		}
+		readSuccesses++
+
 		val, err := DecodeFloat64(e.meta.DataType, raw)
 		if err != nil {
 			dropped++
@@ -198,7 +235,7 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 			dropped++
 			continue
 		}
-		r := model.Reading{
+		rawReadings = append(rawReadings, model.Reading{
 			Category: e.spec.Category,
 			Source:   "smc",
 			Group:    e.spec.Group,
@@ -207,23 +244,71 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 			Value:    val,
 			Unit:     e.spec.Unit,
 			LegacyID: e.spec.LegacyID,
-		}
-		if fam.IsAppleSilicon() && r.Category == model.CategoryTemperature && r.Group == "cpu" && r.Value != model.GatedTempCelsius {
-			cpuActiveTemps++
-		}
-		tempReadings = append(tempReadings, r)
+		})
 	}
 
-	// Filter out parked/gated 40.0 C Apple Silicon temperature readings when non-gated cores exist.
-	for _, r := range tempReadings {
-		if fam.IsAppleSilicon() && r.Category == model.CategoryTemperature && r.Value == model.GatedTempCelsius && cpuActiveTemps > 0 {
+	// If every discovered sensor read failed (e.g. post-wake SMC reset), schedule re-discovery
+	// after two consecutive failures while retaining the last known inventory until re-populated.
+	if len(c.entries) > 0 && readSuccesses == 0 {
+		c.consecutiveReadFails++
+		if c.consecutiveReadFails >= 2 {
+			c.discovered = false
+			c.consecutiveReadFails = 0
+		}
+		return dropped, fmt.Errorf("all %d AppleSMC sensor reads failed", len(c.entries))
+	}
+	c.consecutiveReadFails = 0
+
+	filtered, gatedDrops := FilterAppleSiliconGatedCPU(rawReadings, fam.IsAppleSilicon())
+	dropped += gatedDrops
+	snap.Readings = append(snap.Readings, filtered...)
+
+	return dropped, nil
+}
+
+// FilterAppleSiliconGatedCPU drops exact 40.0 C power-gated sentinel values ONLY on
+// Apple Silicon CPU Tp*/Te* keys AND only when at least two non-40.0 C CPU core keys
+// are clearly warmer (>= 45.0 C), preserving non-CPU sensors (battery/GPU/ambient),
+// genuinely cool ~40 C cores, and ambiguous all-40 C states.
+func FilterAppleSiliconGatedCPU(readings []model.Reading, isAppleSilicon bool) ([]model.Reading, uint64) {
+	if !isAppleSilicon || len(readings) == 0 {
+		return readings, 0
+	}
+
+	activeCount := 0
+	minActiveTemp := 1e9
+	for _, r := range readings {
+		if isAppleSiliconCPUCoreKey(r) && r.Value != model.GatedTempCelsius {
+			activeCount++
+			if r.Value < minActiveTemp {
+				minActiveTemp = r.Value
+			}
+		}
+	}
+
+	// Only drop exact 40.0 C CPU core keys when active cores prove the die is hot.
+	shouldFilter := activeCount >= gatedCPUMinActiveCnt && minActiveTemp >= gatedCPUMinActiveTemp
+	if !shouldFilter {
+		return readings, 0
+	}
+
+	out := make([]model.Reading, 0, len(readings))
+	var dropped uint64
+	for _, r := range readings {
+		if isAppleSiliconCPUCoreKey(r) && r.Value == model.GatedTempCelsius {
 			dropped++
 			continue
 		}
-		snap.Readings = append(snap.Readings, r)
+		out = append(out, r)
 	}
+	return out, dropped
+}
 
-	return dropped, nil
+func isAppleSiliconCPUCoreKey(r model.Reading) bool {
+	if r.Category != model.CategoryTemperature || r.Group != "cpu" || len(r.Key) != 4 || r.Key[0] != 'T' {
+		return false
+	}
+	return r.Key[1] == 'p' || r.Key[1] == 'e'
 }
 
 func (c *Collector) collectFans(conn C.io_connect_t, snap *model.Snapshot, dropped *uint64) {
@@ -236,11 +321,22 @@ func (c *Collector) collectFans(conn C.io_connect_t, snap *model.Snapshot, dropp
 		return
 	}
 	fanCount, err := DecodeUint32(fnumMeta.DataType, raw)
-	if err != nil || fanCount == 0 {
+	if err != nil {
+		*dropped++
 		return
 	}
-	if fanCount > maxFans {
-		fanCount = maxFans
+
+	// Record hardware fan count independently of individual per-fan RPM read outcomes.
+	snap.FanCount = int(fanCount)
+	snap.HasFanCount = true
+	if fanCount == 0 {
+		return
+	}
+
+	limit := int(fanCount)
+	if limit > maxFans {
+		limit = maxFans
+		snap.SMCTrunc = true
 	}
 
 	if ftstMeta, ok := c.fanMetas["Ftst"]; ok {
@@ -252,35 +348,35 @@ func (c *Collector) collectFans(conn C.io_connect_t, snap *model.Snapshot, dropp
 		}
 	}
 
-	for i := range int(fanCount) {
+	for i := range limit {
 		fr := model.FanReading{Index: i + 1}
 
 		if v, ok := c.readFanFloat(conn, fmt.Sprintf("F%dAc", i), dropped); ok {
 			fr.CurrentRPM = v
+			fr.HasCurrent = true
 		}
-		if v, ok := c.readFanFloat(conn, fmt.Sprintf("F%dMn", i), dropped); ok && v > 0 {
+		if v, ok := c.readFanFloat(conn, fmt.Sprintf("F%dMn", i), dropped); ok {
 			fr.MinRPM = v
 			fr.HasMin = true
 		}
-		if v, ok := c.readFanFloat(conn, fmt.Sprintf("F%dMx", i), dropped); ok && v > 0 {
+		if v, ok := c.readFanFloat(conn, fmt.Sprintf("F%dMx", i), dropped); ok {
 			fr.MaxRPM = v
 			fr.HasMax = true
 		}
-		if v, ok := c.readFanFloat(conn, fmt.Sprintf("F%dTg", i), dropped); ok && v > 0 {
+		if v, ok := c.readFanFloat(conn, fmt.Sprintf("F%dTg", i), dropped); ok {
 			fr.TargetRPM = v
 			fr.HasTarget = true
 		}
 
 		// Fan mode: F%dMd on M1-M4/Intel, lowercase F%dmd on M5/M6.
+		// Map only documented values (0=auto, 1=manual); omit unknown codes.
 		for _, tpl := range []string{"F%dMd", "F%dmd"} {
 			mKey := fmt.Sprintf(tpl, i)
 			if mMeta, exists := c.fanMetas[mKey]; exists {
 				if mraw, ok := readRawBytes(conn, mMeta); ok {
 					if mv, err := DecodeUint32(mMeta.DataType, mraw); err == nil {
-						if mv == 0 {
-							fr.Mode = "auto"
-						} else {
-							fr.Mode = "manual"
+						if mode, valid := decodeFanMode(mv); valid {
+							fr.Mode = mode
 						}
 						break
 					}
@@ -288,7 +384,20 @@ func (c *Collector) collectFans(conn C.io_connect_t, snap *model.Snapshot, dropp
 			}
 		}
 
-		snap.Fans = append(snap.Fans, fr)
+		if fr.HasCurrent || fr.HasMin || fr.HasMax || fr.HasTarget || fr.Mode != "" {
+			snap.Fans = append(snap.Fans, fr)
+		}
+	}
+}
+
+func decodeFanMode(v uint32) (string, bool) {
+	switch v {
+	case 0:
+		return "auto", true
+	case 1:
+		return "manual", true
+	default:
+		return "", false
 	}
 }
 
@@ -311,4 +420,12 @@ func (c *Collector) readFanFloat(conn C.io_connect_t, key string, dropped *uint6
 		return 0, false
 	}
 	return v, true
+}
+
+func validateSMCReplySize(outSize uintptr, smcResult uint8, requestedDataSize uint32, isReadBytes bool) bool {
+	var flag C.int
+	if isReadBytes {
+		flag = 1
+	}
+	return C.mse_smc_validate_reply_size(C.size_t(outSize), C.uint8_t(smcResult), C.uint32_t(requestedDataSize), flag) != 0
 }

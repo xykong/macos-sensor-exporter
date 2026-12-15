@@ -33,7 +33,14 @@ English | [简体中文](README_zh.md)
 | Flag | Collector | Notes |
 |---|---|---|
 | `--collector-ioreport` | `ioreport` | Dynamically loads `/usr/lib/libIOReport.dylib` (no link-time private dependency). Exposes active monotonic energy counters (`joules_total`), non-blocking derived watts, GPU CLTM throttling, and `UVWarn`. Note: on macOS 26/27 rootless, some CPU/ANE channels may be frozen by the OS and are automatically excluded; compare against SMC `PSTR` under heavy matrix/AI workloads. |
-| `--collector-gui` | `gui` | Monitors whether an interactive macOS console user desktop session is active (`SCDynamicStoreCopyConsoleUser` / `CGSessionCopyCurrentDictionary`, zero private WindowServer IPC). Ideal for macOS GUI CI nodes. |
+| `--collector-gui` | `gui` | Monitors whether an interactive macOS console user desktop session is active (`SCDynamicStoreCopyConsoleUser` / `CGSessionCopyCurrentDictionary`, zero private WindowServer IPC). Omits unavailable Quartz flags when running outside a GUI session (e.g. `LaunchDaemon`). Pass `--gui-export-user` to opt in to exporting console username/UID via `macos_gui_session_user_info`. |
+
+## Configuration & Migration from v1
+
+- **Precedence**: CLI flag > `MACOS_SENSOR_*` environment variable > YAML config file (`--config`) > default.
+- **Environment variables (v2 change)**: v2 uses the `MACOS_SENSOR_` prefix with hyphens mapped to underscores (e.g., `MACOS_SENSOR_LISTEN_ADDRESS`, `MACOS_SENSOR_METRICS_MODE`, `MACOS_SENSOR_CACHE_TTL`, `MACOS_SENSOR_PATTERN`) instead of v1's unprefixed variables.
+- **Fail-fast config**: Explicitly passing an unreadable or malformed `--config` file exits with an error rather than falling back to defaults.
+- **Legacy compatibility (`--metrics-mode=legacy|both`)**: Preserves v1.1.1 wire names for temperatures, rails, 1-based fan speeds (`sensor_fan_*_rpm{index="1"}`), and real laptop battery telemetry, with canonicalized family `HELP` strings. Fake desktop battery zeros and corrupt sentinel temperatures (e.g. `59,701 °C` on Intel or `4 °C` on Apple Silicon) are intentionally excluded.
 
 ## Usage
 
@@ -71,4 +78,4 @@ make build-all  # Build arm64 + amd64 darwin binaries
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

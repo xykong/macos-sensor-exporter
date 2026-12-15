@@ -2,6 +2,7 @@ package exporter
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -10,6 +11,11 @@ import (
 
 	"github.com/xykong/macos-sensor-exporter/internal/model"
 	"github.com/xykong/macos-sensor-exporter/internal/platform"
+)
+
+const (
+	defaultAcquireTimeout = 10 * time.Second
+	defaultCloseTimeout   = 3 * time.Second
 )
 
 // BuildInfo carries compile-time version metadata injected via ldflags.
@@ -25,18 +31,37 @@ type Closer interface {
 	Close()
 }
 
+// PublishedSnapshot is an immutable generation-consistent publication bundling a hardware
+// snapshot with its exact cumulative drop counts and real acquisition counter.
+type PublishedSnapshot struct {
+	Snapshot     *model.Snapshot
+	DroppedTotal map[string]uint64
+	ScrapesTotal uint64
+	Generation   uint64
+}
+
 // Engine orchestrates all enabled collectors with singleflight deduplication,
-// optional short TTL caching, per-collector error isolation, and monotonic drop counters.
+// caller-independent bounded acquisitions, generation-consistent TTL caching,
+// per-collector error isolation, and bounded graceful shutdown.
 type Engine struct {
-	collectors []model.Collector
-	cacheTTL   time.Duration
-	logger     *slog.Logger
+	collectors     []model.Collector
+	cacheTTL       time.Duration
+	acquireTimeout time.Duration
+	logger         *slog.Logger
+
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
 
 	sf singleflight.Group
 
 	mu           sync.Mutex
-	cachedSnap   *model.Snapshot
+	closing      bool
+	closed       bool
+	inFlightWG   sync.WaitGroup
+	cached       *PublishedSnapshot
 	cachedAt     time.Time
+	generation   uint64
+	scrapesTotal uint64
 	droppedTotal map[string]uint64
 }
 
@@ -45,54 +70,173 @@ func NewEngine(collectors []model.Collector, cacheTTL time.Duration, logger *slo
 	if logger == nil {
 		logger = slog.Default()
 	}
+	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &Engine{
-		collectors:   collectors,
-		cacheTTL:     cacheTTL,
-		logger:       logger,
-		droppedTotal: make(map[string]uint64, len(collectors)),
+		collectors:     collectors,
+		cacheTTL:       cacheTTL,
+		acquireTimeout: defaultAcquireTimeout,
+		logger:         logger,
+		rootCtx:        rootCtx,
+		rootCancel:     rootCancel,
+		droppedTotal:   make(map[string]uint64, len(collectors)),
 	}
 }
 
-// Close releases resources held by any collector implementing Closer.
+// SetAcquireTimeout overrides the bounded acquisition timeout (useful for tests).
+func (e *Engine) SetAcquireTimeout(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if d > 0 {
+		e.acquireTimeout = d
+	}
+}
+
+// BeginShutdown rejects new acquisitions and cancels the shared acquisition context
+// without waiting, allowing HTTP handlers to unblock before Close drains active work.
+func (e *Engine) BeginShutdown() {
+	e.mu.Lock()
+	e.closing = true
+	e.mu.Unlock()
+	e.rootCancel()
+}
+
+// Close stops new work, waits up to defaultCloseTimeout for active acquisitions to drain,
+// and closes every collector implementing Closer strictly after the last user finishes.
 func (e *Engine) Close() {
-	for _, col := range e.collectors {
-		if cl, ok := col.(Closer); ok {
-			cl.Close()
-		}
-	}
+	_ = e.CloseWithTimeout(defaultCloseTimeout)
 }
 
-// CollectSnapshot returns a coherent hardware snapshot, coalescing concurrent callers
-// via singleflight and serving cached snapshots within cacheTTL.
-func (e *Engine) CollectSnapshot(ctx context.Context) (*model.Snapshot, map[string]uint64) {
-	if e.cacheTTL > 0 {
-		e.mu.Lock()
-		if e.cachedSnap != nil && time.Since(e.cachedAt) < e.cacheTTL {
-			snap := e.cachedSnap
-			drops := e.copyDropsLocked()
-			e.mu.Unlock()
-			return snap, drops
+// CloseWithTimeout stops new work, cancels active Go-level loops, drains in-flight
+// acquisitions up to timeout, and closes all Closer collectors once drained.
+// If a native C call remains blocked past timeout, collector closure is deferred to
+// a background completion watcher so shutdown still returns within bounded time.
+func (e *Engine) CloseWithTimeout(timeout time.Duration) error {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil
+	}
+	e.closing = true
+	e.mu.Unlock()
+
+	e.rootCancel()
+
+	done := make(chan struct{})
+	go func() {
+		e.inFlightWG.Wait()
+		close(done)
+	}()
+
+	closeAll := func() {
+		for _, col := range e.collectors {
+			if cl, ok := col.(Closer); ok {
+				cl.Close()
+			}
 		}
+		e.mu.Lock()
+		e.closed = true
 		e.mu.Unlock()
 	}
 
-	v, _, _ := e.sf.Do("scrape", func() (any, error) {
-		snap := e.runAll(ctx)
+	if timeout <= 0 {
+		timeout = defaultCloseTimeout
+	}
+
+	select {
+	case <-done:
+		closeAll()
+		return nil
+	case <-time.After(timeout):
+		e.logger.Warn("engine shutdown drain timed out waiting for blocked collector; deferring close", "timeout", timeout)
+		go func() {
+			<-done
+			closeAll()
+		}()
+		return fmt.Errorf("engine close drain timed out after %s", timeout)
+	}
+}
+
+// CollectSnapshot returns an immutable generation-consistent snapshot bundle.
+// Concurrent callers coalesce onto a single bounded engine-owned acquisition via DoChan,
+// so canceling one caller's context unblocks only that caller without aborting other waiters
+// or caching canceled generations.
+func (e *Engine) CollectSnapshot(ctx context.Context) (*PublishedSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	e.mu.Lock()
+	if e.closing {
+		e.mu.Unlock()
+		return nil, context.Canceled
+	}
+	if e.cacheTTL > 0 && e.cached != nil && time.Since(e.cachedAt) < e.cacheTTL {
+		pub := e.cached
+		e.mu.Unlock()
+		return pub, nil
+	}
+	e.mu.Unlock()
+
+	ch := e.sf.DoChan("scrape", func() (any, error) {
 		e.mu.Lock()
-		e.cachedSnap = snap
-		e.cachedAt = time.Now()
+		if e.closing {
+			e.mu.Unlock()
+			return nil, context.Canceled
+		}
+		// Recheck TTL inside the flight to avoid redundant scrapes after a paused miss.
+		if e.cacheTTL > 0 && e.cached != nil && time.Since(e.cachedAt) < e.cacheTTL {
+			pub := e.cached
+			e.mu.Unlock()
+			return pub, nil
+		}
+		acqTimeout := e.acquireTimeout
+		if acqTimeout <= 0 {
+			acqTimeout = defaultAcquireTimeout
+		}
+		// Register active flight under mutex BEFORE releasing to eliminate any Close() race.
+		e.inFlightWG.Add(1)
+		e.mu.Unlock()
+		defer e.inFlightWG.Done()
+
+		acqCtx, cancel := context.WithTimeout(e.rootCtx, acqTimeout)
+		defer cancel()
+
+		snap := e.runAll(acqCtx)
+		if err := acqCtx.Err(); err != nil {
+			// Never publish or cache canceled or timed-out partial generations.
+			return nil, err
+		}
+
+		e.mu.Lock()
+		e.generation++
+		e.scrapesTotal++
+		snap.Generation = e.generation
 		for _, st := range snap.Collectors {
 			e.droppedTotal[st.Name] += st.DroppedReadings
 		}
+		pub := &PublishedSnapshot{
+			Snapshot:     snap,
+			DroppedTotal: e.copyDropsLocked(),
+			ScrapesTotal: e.scrapesTotal,
+			Generation:   e.generation,
+		}
+		if !e.closing {
+			e.cached = pub
+			e.cachedAt = time.Now()
+		}
 		e.mu.Unlock()
-		return snap, nil
+		return pub, nil
 	})
 
-	e.mu.Lock()
-	drops := e.copyDropsLocked()
-	e.mu.Unlock()
-
-	return v.(*model.Snapshot), drops
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*PublishedSnapshot), nil
+	}
 }
 
 func (e *Engine) copyDropsLocked() map[string]uint64 {
@@ -107,7 +251,7 @@ func (e *Engine) runAll(ctx context.Context) *model.Snapshot {
 	hw := platform.Detect()
 	n := len(e.collectors)
 
-	// Run independent collectors concurrently into isolated partial snapshots,
+	// Run independent collectors into isolated partial snapshots,
 	// then merge deterministically in collector registration order.
 	partials := make([]model.Snapshot, n)
 	stats := make([]model.CollectorStats, n)
@@ -121,17 +265,32 @@ func (e *Engine) runAll(ctx context.Context) *model.Snapshot {
 		dropped, err := c.Collect(ctx, &partials[idx])
 		dur := time.Since(start)
 
+		truncated := false
+		switch c.Name() {
+		case "smc":
+			truncated = partials[idx].SMCTrunc
+		case "hid":
+			truncated = partials[idx].HIDTrunc
+		case "gpu":
+			truncated = partials[idx].GPUTrunc
+		case "storage":
+			truncated = partials[idx].StorageTrunc
+		case "ioreport":
+			truncated = partials[idx].IOReport.OverflowCount > 0
+		}
+
 		st := model.CollectorStats{
 			Name:            c.Name(),
 			Duration:        dur,
 			Success:         err == nil,
 			DroppedReadings: dropped,
+			Truncated:       truncated,
 		}
 		if err != nil {
 			st.Error = err.Error()
 			e.logger.Warn("collector failed", "collector", c.Name(), "duration", dur, "error", err)
 		} else {
-			e.logger.Debug("collector succeeded", "collector", c.Name(), "duration", dur, "dropped", dropped)
+			e.logger.Debug("collector succeeded", "collector", c.Name(), "duration", dur, "dropped", dropped, "truncated", truncated)
 		}
 		stats[idx] = st
 	}
@@ -156,12 +315,15 @@ func (e *Engine) runAll(ctx context.Context) *model.Snapshot {
 	}
 
 	for _, idx := range fastIdxs {
+		if ctx.Err() != nil {
+			break
+		}
 		runOne(idx, e.collectors[idx])
 	}
 	wg.Wait()
 
 	// Sample self observability last so Mach port / RSS reflect post-scrape steady state.
-	if selfIdx >= 0 {
+	if selfIdx >= 0 && ctx.Err() == nil {
 		runOne(selfIdx, e.collectors[selfIdx])
 	}
 
@@ -173,6 +335,16 @@ func (e *Engine) runAll(ctx context.Context) *model.Snapshot {
 	for i := range partials {
 		p := &partials[i]
 		snap.Readings = append(snap.Readings, p.Readings...)
+		if p.SMCTrunc {
+			snap.SMCTrunc = true
+		}
+		if p.HIDTrunc {
+			snap.HIDTrunc = true
+		}
+		if p.HasFanCount {
+			snap.FanCount = p.FanCount
+			snap.HasFanCount = true
+		}
 		snap.Fans = append(snap.Fans, p.Fans...)
 		if p.FanForce != nil {
 			snap.FanForce = p.FanForce
@@ -181,10 +353,16 @@ func (e *Engine) runAll(ctx context.Context) *model.Snapshot {
 			snap.Thermal = p.Thermal
 		}
 		snap.GPUs = append(snap.GPUs, p.GPUs...)
+		if p.GPUTrunc {
+			snap.GPUTrunc = true
+		}
 		if p.Battery.Present {
 			snap.Battery = p.Battery
 		}
 		snap.Storage = append(snap.Storage, p.Storage...)
+		if p.StorageTrunc {
+			snap.StorageTrunc = true
+		}
 		if p.IOReport.Available {
 			snap.IOReport = p.IOReport
 		}

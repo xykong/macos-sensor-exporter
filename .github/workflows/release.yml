@@ -23,13 +23,17 @@ jobs:
           go-version: '1.24'
           cache: true
 
-      - name: L0 Static Analysis & License Purity Gates
+      - name: L0 Non-Mutating Module Tidy, Static Analysis & License Gates
         run: |
+          go mod tidy -diff
           bash scripts/analyze_cgo.sh
           bash scripts/check_licenses.sh
 
-      - name: L1 Race, Golden Replay & Promlint Tests
-        run: go test -race -v ./...
+      - name: L1 Cross-Arch Vet & Race Tests
+        run: |
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go vet ./...
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go vet ./...
+          go test -race -count=1 -v ./...
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6

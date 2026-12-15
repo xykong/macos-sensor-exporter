@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -30,13 +32,18 @@ func SetBuildInfo(bi exporter.BuildInfo) {
 }
 
 var rootCmd = &cobra.Command{
-	Use:   "macos-sensor-exporter",
-	Short: "Production-grade Prometheus hardware & platform telemetry exporter for macOS",
+	Use:           "macos-sensor-exporter",
+	Short:         "Production-grade Prometheus hardware & platform telemetry exporter for macOS",
+	SilenceUsage:  true,
+	SilenceErrors: false,
 	Long: `macos-sensor-exporter v2 is a rootless, MIT-licensed Prometheus exporter for
 macOS and Apple Silicon / Intel hardware telemetry:
   SMC sensors, IOHID sensors, thermal pressure, GPU utilization/memory,
   battery & USB-C PD power, NVMe SMART & storage I/O, optional IOReport
   energy/throttling, and optional GUI session health.`,
+	PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
+		return initLogger()
+	},
 }
 
 func Execute() {
@@ -46,45 +53,66 @@ func Execute() {
 }
 
 func init() {
-	cobra.OnInitialize(initConfig)
-
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default: $HOME/.macos-sensor-exporter.yaml)")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable debug logging")
 	rootCmd.PersistentFlags().StringVar(&logFormat, "log-format", "text", "log format: text or json")
 }
 
-func initConfig() {
+func initLogger() error {
 	level := slog.LevelInfo
 	if verbose {
 		level = slog.LevelDebug
 	}
 	opts := &slog.HandlerOptions{Level: level}
-	if logFormat == "json" {
-		logger = slog.New(slog.NewJSONHandler(os.Stderr, opts))
-	} else {
+	switch logFormat {
+	case "text", "":
 		logger = slog.New(slog.NewTextHandler(os.Stderr, opts))
+	case "json":
+		logger = slog.New(slog.NewJSONHandler(os.Stderr, opts))
+	default:
+		return fmt.Errorf("invalid --log-format %q (valid: text, json)", logFormat)
 	}
 	slog.SetDefault(logger)
+	return nil
+}
 
-	if cfgFile != "" {
-		viper.SetConfigFile(cfgFile)
+// loadCommandConfig constructs an isolated Viper instance bound to cmd's flags with
+// precedence: changed CLI flag > MACOS_SENSOR_* env var > config file > flag default.
+// Unreadable or malformed explicit --config files fail fast instead of falling back silently.
+func loadCommandConfig(cmd *cobra.Command, explicitConfig string) (*viper.Viper, error) {
+	v := viper.New()
+	v.SetEnvPrefix("MACOS_SENSOR")
+	v.SetEnvKeyReplacer(strings.NewReplacer("-", "_"))
+	v.AutomaticEnv()
+
+	if explicitConfig != "" {
+		v.SetConfigFile(explicitConfig)
+		if err := v.ReadInConfig(); err != nil {
+			return nil, fmt.Errorf("failed to read config file %q: %w", explicitConfig, err)
+		}
+		logger.Info("loaded config file", "path", v.ConfigFileUsed())
 	} else {
 		if home, err := os.UserHomeDir(); err == nil {
-			viper.AddConfigPath(home)
+			v.AddConfigPath(home)
 		}
-		viper.AddConfigPath(".")
-		viper.SetConfigType("yaml")
-		viper.SetConfigName(".macos-sensor-exporter")
+		v.AddConfigPath(".")
+		v.SetConfigType("yaml")
+		v.SetConfigName(".macos-sensor-exporter")
+		if err := v.ReadInConfig(); err != nil {
+			var notFound viper.ConfigFileNotFoundError
+			if !errors.As(err, &notFound) {
+				return nil, fmt.Errorf("failed to read config file: %w", err)
+			}
+		} else {
+			logger.Info("loaded config file", "path", v.ConfigFileUsed())
+		}
 	}
 
-	viper.SetEnvPrefix("MACOS_SENSOR")
-	viper.AutomaticEnv()
-
-	if err := viper.ReadInConfig(); err != nil {
-		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
-			logger.Warn("failed to read config file, using defaults/flags", "error", err)
+	if cmd != nil {
+		if err := v.BindPFlags(cmd.Flags()); err != nil {
+			return nil, fmt.Errorf("failed to bind command flags: %w", err)
 		}
-	} else {
-		logger.Info("loaded config file", "path", viper.ConfigFileUsed())
 	}
+
+	return v, nil
 }

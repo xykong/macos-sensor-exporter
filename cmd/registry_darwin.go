@@ -23,6 +23,7 @@ type CollectorOptions struct {
 	EnabledList    string // comma-separated explicit collector list; empty = defaults + opt-ins
 	EnableIOReport bool
 	EnableGUI      bool
+	GUIExportUser  bool
 	SMCDiscoverAll bool
 	HIDForce       bool
 }
@@ -36,7 +37,7 @@ func buildCollectors(opts CollectorOptions) ([]model.Collector, error) {
 		battery.NewCollector(),
 		storage.NewCollector(),
 		ioreport.NewCollector(),
-		gui.NewCollector(),
+		gui.NewCollector(opts.GUIExportUser),
 		selfobs.NewCollector(),
 	}
 
@@ -45,7 +46,7 @@ func buildCollectors(opts CollectorOptions) ([]model.Collector, error) {
 		byName[c.Name()] = c
 	}
 
-	if strings.TrimSpace(opts.EnabledList) != "" {
+	if opts.EnabledList != "" {
 		var selected []model.Collector
 		seen := make(map[string]struct{})
 		for _, raw := range strings.Split(opts.EnabledList, ",") {
@@ -62,6 +63,9 @@ func buildCollectors(opts CollectorOptions) ([]model.Collector, error) {
 			}
 			seen[name] = struct{}{}
 			selected = append(selected, c)
+		}
+		if len(selected) == 0 {
+			return nil, fmt.Errorf("invalid --collectors %q: must specify at least one valid collector name", opts.EnabledList)
 		}
 		return selected, nil
 	}

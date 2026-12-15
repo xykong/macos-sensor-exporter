@@ -59,7 +59,36 @@ static void mse_unpack_fourcc(uint32_t v, char out[5]) {
     out[4] = '\0';
 }
 
-static kern_return_t mse_smc_call(io_connect_t conn, const mse_smc_param_t *in_p, mse_smc_param_t *out_p) {
+int mse_smc_validate_reply_size(size_t out_size, uint8_t smc_result, uint32_t requested_data_size, int is_read_bytes) {
+    if (out_size > sizeof(mse_smc_param_t)) {
+        return 0;
+    }
+    const size_t min_header = offsetof(mse_smc_param_t, result) + sizeof(uint8_t);
+    if (out_size < min_header) {
+        return 0;
+    }
+    if (smc_result != 0) {
+        return 1;
+    }
+    if (is_read_bytes) {
+        if (requested_data_size == 0 || requested_data_size > 32) {
+            return 0;
+        }
+        const size_t min_payload = offsetof(mse_smc_param_t, bytes) + (size_t)requested_data_size;
+        if (out_size < min_payload) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static kern_return_t mse_smc_call(
+    io_connect_t conn,
+    const mse_smc_param_t *in_p,
+    mse_smc_param_t *out_p,
+    uint32_t requested_data_size,
+    int is_read_bytes
+) {
     size_t out_size = sizeof(*out_p);
     memset(out_p, 0, sizeof(*out_p));
     kern_return_t kr = IOConnectCallStructMethod(
@@ -73,8 +102,8 @@ static kern_return_t mse_smc_call(io_connect_t conn, const mse_smc_param_t *in_p
     if (kr != KERN_SUCCESS) {
         return kr;
     }
-    /* Guard against short kernel writes leaving result=0 from memset. */
-    if (out_size < offsetof(mse_smc_param_t, result) + sizeof(uint8_t)) {
+    /* Guard against short kernel replies leaving result or bytes zero-filled from memset. */
+    if (!mse_smc_validate_reply_size(out_size, out_p->result, requested_data_size, is_read_bytes)) {
         return kIOReturnUnderrun;
     }
     return KERN_SUCCESS;
@@ -121,7 +150,7 @@ kern_return_t mse_smc_read_key_info(io_connect_t conn, const char key[4], mse_sm
     in_p.key = mse_pack_fourcc(key);
     in_p.data8 = MSE_SMC_CMD_READ_INFO;
 
-    kern_return_t kr = mse_smc_call(conn, &in_p, &out_p);
+    kern_return_t kr = mse_smc_call(conn, &in_p, &out_p, 0, 0);
     if (kr != KERN_SUCCESS) {
         return kr;
     }
@@ -152,7 +181,7 @@ kern_return_t mse_smc_read_bytes(io_connect_t conn, const char key[4], uint32_t 
     in_p.key_info.data_size = data_size;
     in_p.data8 = MSE_SMC_CMD_READ_BYTES;
 
-    kern_return_t kr = mse_smc_call(conn, &in_p, &out_p);
+    kern_return_t kr = mse_smc_call(conn, &in_p, &out_p, data_size, 1);
     if (kr != KERN_SUCCESS) {
         return kr;
     }
@@ -199,7 +228,7 @@ kern_return_t mse_smc_read_key_at_index(io_connect_t conn, uint32_t index, char 
     in_p.data8 = MSE_SMC_CMD_READ_INDEX;
     in_p.data32 = index;
 
-    kern_return_t kr = mse_smc_call(conn, &in_p, &out_p);
+    kern_return_t kr = mse_smc_call(conn, &in_p, &out_p, 0, 0);
     if (kr != KERN_SUCCESS) {
         return kr;
     }

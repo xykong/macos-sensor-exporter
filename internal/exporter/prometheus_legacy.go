@@ -1,9 +1,11 @@
 package exporter
 
 import (
+	"context"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -12,34 +14,94 @@ import (
 
 var legacyDigitRe = regexp.MustCompile(`[0-9]+`)
 
-// emitLegacy provides backward-compatible v1.x sensor_* metrics for dashboards
-// migrating gradually from v1 to v2 (--metrics-mode=legacy or --metrics-mode=both).
-// All metrics are strictly deduplicated by family and label signature to prevent
-// Prometheus HTTP 500 registry collisions.
+// LegacyCollector is an unchecked Prometheus collector emitting backward-compatible
+// v1.x sensor_* metrics for gradual dashboard migration (--metrics-mode=legacy or both).
+// Being registered separately from V2Collector satisfies prometheus.NewPedanticRegistry().
+type LegacyCollector struct {
+	engine *Engine
+}
+
+// NewLegacyCollector constructs an unchecked v1-compatible collector backed by Engine.
+func NewLegacyCollector(engine *Engine) *LegacyCollector {
+	return &LegacyCollector{engine: engine}
+}
+
+// Describe intentionally sends no descriptors so Prometheus treats LegacyCollector
+// as an unchecked dynamic collector.
+func (c *LegacyCollector) Describe(_ chan<- *prometheus.Desc) {}
+
+// Collect retrieves the shared generation snapshot and emits canonicalized legacy metrics.
+func (c *LegacyCollector) Collect(ch chan<- prometheus.Metric) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	pub, err := c.engine.CollectSnapshot(ctx)
+	if err != nil {
+		desc := prometheus.NewDesc("sensor_legacy_scrape_error", "Legacy scrape error.", nil, nil)
+		ch <- prometheus.NewInvalidMetric(desc, err)
+		return
+	}
+	emitLegacy(ch, pub.Snapshot)
+}
+
+// emitLegacy provides backward-compatible v1.x sensor_* metrics with canonicalized
+// per-family HELP strings, explicit collision resolution, and zero panics.
 func emitLegacy(ch chan<- prometheus.Metric, snap *model.Snapshot) {
-	// Track label structure per metric family so mixed labeled/unlabeled families never occur.
+	// Track label structure and canonical HELP per metric family so mixed label sets
+	// or case-divergent HELP strings (e.g. GPU Tg0C vs GPU Tg1c) never fail gather.
 	familyHasIndex := make(map[string]bool, 64)
+	familyHelp := make(map[string]string, 64)
 	emitted := make(map[string]struct{}, 256)
 
-	emitOne := func(name, help, index string, val float64) {
+	emitOne := func(name, help, index, fallbackKey string, val float64) {
+		name = sanitizeLegacyMetricName(name)
 		hasIdx := index != ""
 		if prev, exists := familyHasIndex[name]; exists && prev != hasIdx {
-			return
+			// Avoid mixed labeled/unlabeled series in the same family.
+			if prev {
+				index = fallbackKey
+				if index == "" {
+					index = "default"
+				}
+				hasIdx = true
+			} else {
+				return
+			}
+		} else {
+			familyHasIndex[name] = hasIdx
 		}
-		familyHasIndex[name] = hasIdx
+
+		// Canonicalize HELP per family name so e.g. "GPU Tg0C" and "GPU Tg1c" never conflict.
+		canonicalHelp, ok := familyHelp[name]
+		if !ok {
+			canonicalHelp = sanitizeLabel(help)
+			familyHelp[name] = canonicalHelp
+		}
 
 		sig := name + "|" + index
 		if _, dup := emitted[sig]; dup {
-			return
+			// Resolve genuine key collisions explicitly when possible instead of silent drop.
+			if hasIdx && fallbackKey != "" {
+				altIdx := index + "_" + sanitizeLegacyToken(fallbackKey)
+				altSig := name + "|" + altIdx
+				if _, dup2 := emitted[altSig]; !dup2 {
+					index = altIdx
+					sig = altSig
+				} else {
+					return
+				}
+			} else {
+				return
+			}
 		}
 		emitted[sig] = struct{}{}
 
 		constLabels := prometheus.Labels{}
 		if hasIdx {
-			constLabels["index"] = index
+			constLabels["index"] = sanitizeLabel(index)
 		}
-		desc := prometheus.NewDesc(name, help, nil, constLabels)
-		ch <- prometheus.MustNewConstMetric(desc, prometheus.GaugeValue, val)
+		desc := prometheus.NewDesc(name, canonicalHelp, nil, constLabels)
+		emitSafeConstMetric(ch, desc, prometheus.GaugeValue, val)
 	}
 
 	for _, r := range snap.Readings {
@@ -48,23 +110,49 @@ func emitLegacy(ch chan<- prometheus.Metric, snap *model.Snapshot) {
 			descText = r.Sensor
 		}
 		name, help, idx := legacyMetricMeta(r.Category, descText)
-		emitOne(name, help, idx, r.Value)
+		emitOne(name, help, idx, r.Key, r.Value)
 	}
 
-	if len(snap.Fans) > 0 {
-		emitOne("sensor_fans_fan_count", "Fans Fan Count", "", float64(len(snap.Fans)))
-		for _, f := range snap.Fans {
-			idx := strconv.Itoa(f.Index)
-			emitOne("sensor_fan_current_speed_rpm", "Fan Current Speed", idx, f.CurrentRPM)
-			if f.HasMin {
-				emitOne("sensor_fan_minimal_speed_rpm", "Fan Minimal Speed", idx, f.MinRPM)
-			}
-			if f.HasMax {
-				emitOne("sensor_fan_maximum_speed_rpm", "Fan Maximum Speed", idx, f.MaxRPM)
-			}
-			if f.HasTarget {
-				emitOne("sensor_fan_target_speed_rpm", "Fan Target Speed", idx, f.TargetRPM)
-			}
+	// Fans: match real v1.1.1 exposition (1-based index, independent fan count, valid fields only).
+	if snap.HasFanCount {
+		emitOne("sensor_fans_fan_count", "Fans Fan Count", "", "", float64(snap.FanCount))
+	} else if len(snap.Fans) > 0 {
+		emitOne("sensor_fans_fan_count", "Fans Fan Count", "", "", float64(len(snap.Fans)))
+	}
+	for _, f := range snap.Fans {
+		idx := strconv.Itoa(f.Index)
+		if f.HasCurrent {
+			emitOne("sensor_fan_current_speed_rpm", "Fan Current Speed", idx, "", f.CurrentRPM)
+		}
+		if f.HasMin {
+			emitOne("sensor_fan_minimal_speed_rpm", "Fan Minimal Speed", idx, "", f.MinRPM)
+		}
+		if f.HasMax {
+			emitOne("sensor_fan_maximum_speed_rpm", "Fan Maximum Speed", idx, "", f.MaxRPM)
+		}
+		if f.HasTarget {
+			emitOne("sensor_fan_target_speed_rpm", "Fan Target Speed", idx, "", f.TargetRPM)
+		}
+	}
+
+	// Battery: emit v1-compatible battery legacy metrics only when a real battery is present.
+	if snap.Battery.Present {
+		b := snap.Battery
+		emitOne("sensor_battery_battery_count", "Battery Battery Count", "", "", 1)
+		if b.HasPower {
+			emitOne("sensor_battery_battery_power", "Battery Battery Power", "", "", b.PowerWatts)
+		}
+		if b.HasTemperature {
+			emitOne("sensor_battery_battery_temperature_celsius", "Battery Battery Temperature", "", "", b.TemperatureCelsius)
+		}
+		if b.HasChargeRatio {
+			emitOne("sensor_battery_battery_charge", "Battery Battery Charge", "", "", b.ChargeRatio*100.0)
+		}
+		if b.HasCycleCount {
+			emitOne("sensor_battery_battery_cycles", "Battery Battery Cycles", "", "", float64(b.CycleCount))
+		}
+		if b.HasHealthRatio {
+			emitOne("sensor_battery_battery_health", "Battery Battery Health", "", "", b.HealthRatio*100.0)
 		}
 	}
 }
@@ -73,23 +161,51 @@ func legacyMetricMeta(cat model.Category, description string) (name, help, index
 	catLabel := legacyCategoryLabel(cat)
 	unitSuffix := legacyUnitSuffix(cat)
 
-	help = catLabel + " " + description
+	rawHelp := catLabel + " " + description
 	idxMatches := legacyDigitRe.FindAllStringIndex(description, -1)
 	if len(idxMatches) == 1 && idxMatches[0][0] > 0 {
 		index = description[idxMatches[0][0]:idxMatches[0][1]]
-		help = description[:idxMatches[0][0]] + description[idxMatches[0][1]:]
+		rawHelp = description[:idxMatches[0][0]] + description[idxMatches[0][1]:]
 	}
 
-	help = strings.TrimSpace(strings.ReplaceAll(help, "  ", " "))
-	fq := strings.ToLower(help)
-	replacer := strings.NewReplacer(" ", "_", ".", "_", "-", "_", "(", "", ")", "", "/", "_")
-	fq = replacer.Replace(fq)
-	for strings.Contains(fq, "__") {
-		fq = strings.ReplaceAll(fq, "__", "_")
+	rawHelp = strings.TrimSpace(strings.ReplaceAll(rawHelp, "  ", " "))
+	fq := sanitizeLegacyToken(rawHelp)
+	if fq == "" {
+		fq = "unknown"
 	}
-	fq = strings.Trim(fq, "_")
 	name = "sensor_" + fq + unitSuffix
+	// Derive deterministic canonical HELP from normalized fq so case differences
+	// across sibling keys (e.g. "GPU Tg0C" vs "GPU Tg1c") never conflict.
+	help = "Legacy sensor " + strings.ReplaceAll(fq, "_", " ")
 	return name, help, index
+}
+
+func sanitizeLegacyToken(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	b.Grow(len(s))
+	prevUnderscore := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevUnderscore = false
+		} else if !prevUnderscore {
+			b.WriteByte('_')
+			prevUnderscore = true
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
+func sanitizeLegacyMetricName(name string) string {
+	tok := sanitizeLegacyToken(name)
+	if tok == "" {
+		return "sensor_unknown"
+	}
+	if tok[0] >= '0' && tok[0] <= '9' {
+		return "sensor_" + tok
+	}
+	return tok
 }
 
 func legacyCategoryLabel(cat model.Category) string {

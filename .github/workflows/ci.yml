@@ -18,17 +18,21 @@ jobs:
           go-version: '1.24'
           cache: true
 
-      - name: L0 Clang Static Analyzer (CoreFoundation & CGo ownership)
+      - name: L0 Non-Mutating Module Tidy Check
+        run: go mod tidy -diff
+
+      - name: L0 Clang Static Analyzer (C/ObjC & inline CGo preambles)
         run: bash scripts/analyze_cgo.sh
 
-      - name: L0 License Purity Check (MIT / zero GPL)
+      - name: L0 License Purity & Notice Check (MIT / zero GPL)
         run: bash scripts/check_licenses.sh
 
       - name: L1 Go Vet & Cross-Arch Build (arm64 + amd64)
         run: |
-          go vet ./...
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go vet ./...
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go vet ./...
           CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -o /dev/null .
           CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go build -o /dev/null .
 
-      - name: L1 Unit, Golden Replay, Promlint & Race Tests
-        run: go test -race -v ./...
+      - name: L1 Unit, Golden Replay, Pedantic Registry, Promlint & Race Tests
+        run: go test -race -count=1 -v ./...

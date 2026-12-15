@@ -13,23 +13,27 @@ import (
 	"github.com/xykong/macos-sensor-exporter/internal/exporter"
 )
 
-var (
-	showOutput       string
-	showCollectors   string
-	showIOReport     bool
-	showGUI          bool
-	showSMCDiscover  bool
-)
-
 var showCmd = &cobra.Command{
 	Use:   "show",
 	Short: "Collect and print macOS hardware & platform telemetry once",
-	RunE: func(_ *cobra.Command, _ []string) error {
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		v, err := loadCommandConfig(cmd, cfgFile)
+		if err != nil {
+			return err
+		}
+
+		outputFmt := v.GetString("output")
+		if outputFmt != "table" && outputFmt != "json" {
+			return fmt.Errorf("invalid --output %q (valid: table, json)", outputFmt)
+		}
+
 		cols, err := buildCollectors(CollectorOptions{
-			EnabledList:    showCollectors,
-			EnableIOReport: showIOReport,
-			EnableGUI:      showGUI,
-			SMCDiscoverAll: showSMCDiscover,
+			EnabledList:    v.GetString("collectors"),
+			EnableIOReport: v.GetBool("collector-ioreport"),
+			EnableGUI:      v.GetBool("collector-gui"),
+			GUIExportUser:  v.GetBool("gui-export-user"),
+			SMCDiscoverAll: v.GetBool("smc-discover-all"),
+			HIDForce:       v.GetBool("hid-force"),
 		})
 		if err != nil {
 			return err
@@ -38,12 +42,16 @@ var showCmd = &cobra.Command{
 		engine := exporter.NewEngine(cols, 0, logger)
 		defer engine.Close()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 
-		snap, _ := engine.CollectSnapshot(ctx)
+		pub, err := engine.CollectSnapshot(ctx)
+		if err != nil {
+			return fmt.Errorf("collection failed: %w", err)
+		}
+		snap := pub.Snapshot
 
-		if showOutput == "json" {
+		if outputFmt == "json" {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
 			return enc.Encode(snap)
@@ -65,56 +73,146 @@ var showCmd = &cobra.Command{
 		for _, r := range snap.Readings {
 			pf("%s\t%s\t%s\t%s\t%s\t%.3f\t%s\n", r.Category, r.Source, r.Group, r.Sensor, r.Key, r.Value, r.Unit)
 		}
-		if len(snap.Fans) > 0 {
-			pl("\nFAN\tCURRENT_RPM\tMIN_RPM\tMAX_RPM\tTARGET_RPM\tMODE")
-			for _, f := range snap.Fans {
-				pf("%d\t%.0f\t%.0f\t%.0f\t%.0f\t%s\n", f.Index, f.CurrentRPM, f.MinRPM, f.MaxRPM, f.TargetRPM, f.Mode)
+		if snap.HasFanCount || len(snap.Fans) > 0 {
+			if snap.HasFanCount {
+				pf("\nFans Reported (FNum):\t%d\n", snap.FanCount)
+			}
+			if len(snap.Fans) > 0 {
+				pl("FAN\tCURRENT_RPM\tMIN_RPM\tMAX_RPM\tTARGET_RPM\tMODE")
+				for _, f := range snap.Fans {
+					mode := f.Mode
+					if mode == "" {
+						mode = "-"
+					}
+					pf("%d\t%s\t%s\t%s\t%s\t%s\n",
+						f.Index,
+						fmtOptFloat(f.HasCurrent, "%.0f", f.CurrentRPM),
+						fmtOptFloat(f.HasMin, "%.0f", f.MinRPM),
+						fmtOptFloat(f.HasMax, "%.0f", f.MaxRPM),
+						fmtOptFloat(f.HasTarget, "%.0f", f.TargetRPM),
+						mode,
+					)
+				}
 			}
 		}
 		if len(snap.GPUs) > 0 {
-			pl("\nGPU\tMODEL\tDEVICE_UTIL\tALLOC_MIB\tIN_USE_MIB\tRECOVERIES")
+			pl("\nGPU_ID\tMODEL\tDEVICE_UTIL\tALLOC_MIB\tIN_USE_MIB\tRECOVERIES")
 			for _, g := range snap.GPUs {
-				pf("%d\t%s\t%.0f%%\t%.1f\t%.1f\t%d\n",
-					g.Index, g.Model, g.DeviceUtilization*100,
-					g.AllocatedMemoryBytes/(1024*1024), g.InUseMemoryBytes/(1024*1024), g.RecoveryCount)
+				gid := g.ID
+				if gid == "" {
+					gid = fmt.Sprintf("%d", g.Index)
+				}
+				pf("%s\t%s\t%s\t%s\t%s\t%s\n",
+					gid, g.Model,
+					fmtOptFloat(g.HasDeviceUtilization, "%.0f%%", g.DeviceUtilization*100),
+					fmtOptFloat(g.HasAllocatedMemory, "%.1f", g.AllocatedMemoryBytes/(1024*1024)),
+					fmtOptFloat(g.HasInUseMemory, "%.1f", g.InUseMemoryBytes/(1024*1024)),
+					fmtOptUint64(g.HasRecoveryCount, g.RecoveryCount),
+				)
 			}
 		}
 		if snap.Battery.Present {
-			pf("\nBattery:\thealth=%.1f%% charge=%.1f%% cycles=%d/%d adapter=%.0fW\n",
-				snap.Battery.HealthRatio*100, snap.Battery.ChargeRatio*100,
-				snap.Battery.CycleCount, snap.Battery.DesignCycleCount, snap.Battery.AdapterWatts)
+			b := snap.Battery
+			pf("\nBattery:\thealth=%s charge=%s cycles=%s/%s temp=%s power=%s adapter=%s\n",
+				fmtOptFloat(b.HasHealthRatio, "%.1f%%", b.HealthRatio*100),
+				fmtOptFloat(b.HasChargeRatio, "%.1f%%", b.ChargeRatio*100),
+				fmtOptUint64(b.HasCycleCount, b.CycleCount),
+				fmtOptUint64(b.HasDesignCycleCount, b.DesignCycleCount),
+				fmtOptFloat(b.HasTemperature, "%.2f°C", b.TemperatureCelsius),
+				fmtOptFloat(b.HasPower, "%.2fW", b.PowerWatts),
+				fmtOptFloat(b.HasAdapter, "%.0fW", b.AdapterWatts),
+			)
 		}
 		if len(snap.Storage) > 0 {
-			pl("\nSTORAGE\tMODEL\tTEMP_C\tWEAR_USED\tSPARE\tMEDIA_ERR\tIO_ERR_R/W")
+			pl("\nSTORAGE_ID\tDEVICE\tMODEL\tTEMP_C\tWEAR_USED\tSPARE\tMEDIA_ERR\tIO_ERR_R/W")
 			for _, s := range snap.Storage {
+				ioErr := fmt.Sprintf("%s/%s",
+					fmtOptUint64(s.HasErrorsRead, s.ErrorsReadTotal),
+					fmtOptUint64(s.HasErrorsWritten, s.ErrorsWrittenTotal),
+				)
 				if s.HasSMART {
-					pf("%s\t%s\t%.1f\t%.0f%%\t%.0f%%\t%d\t%d/%d\n",
-						s.Device, s.Model, s.TemperatureCelsius, s.PercentageUsedRatio*100,
-						s.AvailableSpareRatio*100, s.MediaErrorsTotal, s.ErrorsReadTotal, s.ErrorsWrittenTotal)
+					pf("%s\t%s\t%s\t%s\t%.0f%%\t%.0f%%\t%.0f\t%s\n",
+						s.ID, s.Device, s.Model,
+						fmtOptFloat(s.HasSMARTTemperature, "%.1f", s.TemperatureCelsius),
+						s.PercentageUsedRatio*100,
+						s.AvailableSpareRatio*100, s.MediaErrorsTotal, ioErr)
 				} else {
-					pf("%s\t%s\t-\t-\t-\t-\t%d/%d\n",
-						s.Device, s.Model, s.ErrorsReadTotal, s.ErrorsWrittenTotal)
+					pf("%s\t%s\t%s\t-\t-\t-\t-\t%s\n",
+						s.ID, s.Device, s.Model, ioErr)
+				}
+			}
+		}
+		if snap.IOReport.Available {
+			th := snap.IOReport.Throttle
+			pf("\nIOReport:\toverflow=%d uv_warn_total=%s uv_warn_active=%s cltm_ticks=%s cltm_interval_active=%s\n",
+				snap.IOReport.OverflowCount,
+				fmtOptUint64(th.HasUVWarnInstances, th.UVWarnInstances),
+				fmtOptUint64(th.HasUVWarnActive, th.UVWarnActive),
+				fmtOptUint64(th.HasCLTM, th.CLTMThrottledTicks),
+				fmtOptBool(th.HasCLTMInterval, th.CLTMIntervalActive),
+			)
+			if len(snap.IOReport.Energy) > 0 {
+				pl("IOREPORT_SUBSYSTEM\tCHANNEL\tENERGY_J\tPOWER_W")
+				for _, chData := range snap.IOReport.Energy {
+					pf("%s\t%s\t%.6f\t%s\n",
+						chData.Subsystem, chData.Channel, chData.EnergyJoules,
+						fmtOptFloat(chData.HasPower, "%.3f", chData.PowerWatts),
+					)
 				}
 			}
 		}
 		if snap.GUISession.Available {
-			pf("\nGUI Session:\tactive=%v user=%s uid=%d on_console=%v login_done=%v\n",
-				snap.GUISession.Active, snap.GUISession.ConsoleUser, snap.GUISession.ConsoleUID,
-				snap.GUISession.OnConsole, snap.GUISession.LoginDone)
+			userStr := "(redacted; pass --gui-export-user)"
+			if snap.GUISession.ExportUser {
+				if snap.GUISession.HasConsoleUser {
+					userStr = fmt.Sprintf("%s (uid=%d)", snap.GUISession.ConsoleUser, snap.GUISession.ConsoleUID)
+				} else {
+					userStr = "none"
+				}
+			}
+			pf("\nGUI Session:\tactive=%v user=%s on_console=%s login_done=%s\n",
+				snap.GUISession.Active, userStr,
+				fmtOptBool(snap.GUISession.HasCGSession, snap.GUISession.OnConsole),
+				fmtOptBool(snap.GUISession.HasCGSession, snap.GUISession.LoginDone),
+			)
 		}
-		pl("\nCOLLECTOR\tOK\tDURATION\tDROPPED\tERROR")
+		pl("\nCOLLECTOR\tOK\tDURATION\tDROPPED\tTRUNCATED\tERROR")
 		for _, st := range snap.Collectors {
-			pf("%s\t%v\t%s\t%d\t%s\n", st.Name, st.Success, st.Duration.Round(time.Microsecond), st.DroppedReadings, st.Error)
+			pf("%s\t%v\t%s\t%d\t%v\t%s\n", st.Name, st.Success, st.Duration.Round(time.Microsecond), st.DroppedReadings, st.Truncated, st.Error)
 		}
 		return w.Flush()
 	},
 }
 
+func fmtOptFloat(ok bool, format string, v float64) string {
+	if !ok {
+		return "-"
+	}
+	return fmt.Sprintf(format, v)
+}
+
+func fmtOptUint64(ok bool, v uint64) string {
+	if !ok {
+		return "-"
+	}
+	return fmt.Sprintf("%d", v)
+}
+
+func fmtOptBool(ok bool, v bool) string {
+	if !ok {
+		return "-"
+	}
+	return fmt.Sprintf("%v", v)
+}
+
 func init() {
 	rootCmd.AddCommand(showCmd)
-	showCmd.Flags().StringVarP(&showOutput, "output", "o", "table", "output format: table or json")
-	showCmd.Flags().StringVar(&showCollectors, "collectors", "", "explicit comma-separated collector list")
-	showCmd.Flags().BoolVar(&showIOReport, "collector-ioreport", false, "include opt-in libIOReport collector")
-	showCmd.Flags().BoolVar(&showGUI, "collector-gui", false, "include opt-in GUI console session collector")
-	showCmd.Flags().BoolVar(&showSMCDiscover, "smc-discover-all", false, "discover all numeric SMC keys")
+	f := showCmd.Flags()
+	f.StringP("output", "o", "table", "output format: table or json")
+	f.String("collectors", "", "explicit comma-separated collector list")
+	f.Bool("collector-ioreport", false, "include opt-in libIOReport collector")
+	f.Bool("collector-gui", false, "include opt-in GUI console session collector")
+	f.Bool("gui-export-user", false, "include console username and UID in output (opt-in)")
+	f.Bool("smc-discover-all", false, "discover all classified float/fixed-point SMC T/P/V/I keys beyond curated prefixes")
+	f.Bool("hid-force", false, "force IOHID queries even if initial probe detected zero HID sensors")
 }
