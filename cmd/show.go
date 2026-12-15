@@ -22,18 +22,46 @@ var showCmd = &cobra.Command{
 			return err
 		}
 
-		outputFmt := v.GetString("output")
+		outputFmt, err := getStrictString(v, "output")
+		if err != nil {
+			return err
+		}
 		if outputFmt != "table" && outputFmt != "json" {
 			return fmt.Errorf("invalid --output %q (valid: table, json)", outputFmt)
 		}
 
+		enabledList, err := getStrictString(v, "collectors")
+		if err != nil {
+			return err
+		}
+		enIOR, err := getStrictBool(v, "collector-ioreport")
+		if err != nil {
+			return err
+		}
+		enGUI, err := getStrictBool(v, "collector-gui")
+		if err != nil {
+			return err
+		}
+		guiExportUser, err := getStrictBool(v, "gui-export-user")
+		if err != nil {
+			return err
+		}
+		smcAll, err := getStrictBool(v, "smc-discover-all")
+		if err != nil {
+			return err
+		}
+		hidForce, err := getStrictBool(v, "hid-force")
+		if err != nil {
+			return err
+		}
+
 		cols, err := buildCollectors(CollectorOptions{
-			EnabledList:    v.GetString("collectors"),
-			EnableIOReport: v.GetBool("collector-ioreport"),
-			EnableGUI:      v.GetBool("collector-gui"),
-			GUIExportUser:  v.GetBool("gui-export-user"),
-			SMCDiscoverAll: v.GetBool("smc-discover-all"),
-			HIDForce:       v.GetBool("hid-force"),
+			EnabledList:    enabledList,
+			EnableIOReport: enIOR,
+			EnableGUI:      enGUI,
+			GUIExportUser:  guiExportUser,
+			SMCDiscoverAll: smcAll,
+			HIDForce:       hidForce,
 		})
 		if err != nil {
 			return err
@@ -107,7 +135,7 @@ var showCmd = &cobra.Command{
 					fmtOptFloat(g.HasDeviceUtilization, "%.0f%%", g.DeviceUtilization*100),
 					fmtOptFloat(g.HasAllocatedMemory, "%.1f", g.AllocatedMemoryBytes/(1024*1024)),
 					fmtOptFloat(g.HasInUseMemory, "%.1f", g.InUseMemoryBytes/(1024*1024)),
-					fmtOptUint64(g.HasRecoveryCount, g.RecoveryCount),
+					fmtOptUint64(g.HasRecoveryCount && g.HasStableID, g.RecoveryCount),
 				)
 			}
 		}
@@ -120,22 +148,23 @@ var showCmd = &cobra.Command{
 				fmtOptUint64(b.HasDesignCycleCount, b.DesignCycleCount),
 				fmtOptFloat(b.HasTemperature, "%.2f°C", b.TemperatureCelsius),
 				fmtOptFloat(b.HasPower, "%.2fW", b.PowerWatts),
-				fmtOptFloat(b.HasAdapter, "%.0fW", b.AdapterWatts),
+				fmtOptFloat(b.HasAdapterWatts, "%.0fW", b.AdapterWatts),
 			)
 		}
 		if len(snap.Storage) > 0 {
 			pl("\nSTORAGE_ID\tDEVICE\tMODEL\tTEMP_C\tWEAR_USED\tSPARE\tMEDIA_ERR\tIO_ERR_R/W")
 			for _, s := range snap.Storage {
 				ioErr := fmt.Sprintf("%s/%s",
-					fmtOptUint64(s.HasErrorsRead, s.ErrorsReadTotal),
-					fmtOptUint64(s.HasErrorsWritten, s.ErrorsWrittenTotal),
+					fmtOptUint64(s.HasErrorsRead && s.HasStableID, s.ErrorsReadTotal),
+					fmtOptUint64(s.HasErrorsWritten && s.HasStableID, s.ErrorsWrittenTotal),
 				)
 				if s.HasSMART {
-					pf("%s\t%s\t%s\t%s\t%.0f%%\t%.0f%%\t%.0f\t%s\n",
+					pf("%s\t%s\t%s\t%s\t%.0f%%\t%.0f%%\t%s\t%s\n",
 						s.ID, s.Device, s.Model,
 						fmtOptFloat(s.HasSMARTTemperature, "%.1f", s.TemperatureCelsius),
 						s.PercentageUsedRatio*100,
-						s.AvailableSpareRatio*100, s.MediaErrorsTotal, ioErr)
+						s.AvailableSpareRatio*100,
+						fmtOptFloat(s.HasStableID, "%.0f", s.MediaErrorsTotal), ioErr)
 				} else {
 					pf("%s\t%s\t%s\t-\t-\t-\t-\t%s\n",
 						s.ID, s.Device, s.Model, ioErr)
@@ -172,8 +201,8 @@ var showCmd = &cobra.Command{
 			}
 			pf("\nGUI Session:\tactive=%v user=%s on_console=%s login_done=%s\n",
 				snap.GUISession.Active, userStr,
-				fmtOptBool(snap.GUISession.HasCGSession, snap.GUISession.OnConsole),
-				fmtOptBool(snap.GUISession.HasCGSession, snap.GUISession.LoginDone),
+				fmtOptBool(snap.GUISession.HasOnConsole, snap.GUISession.OnConsole),
+				fmtOptBool(snap.GUISession.HasLoginDone, snap.GUISession.LoginDone),
 			)
 		}
 		pl("\nCOLLECTOR\tOK\tDURATION\tDROPPED\tTRUNCATED\tERROR")

@@ -3,12 +3,111 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 
 	"github.com/xykong/macos-sensor-exporter/internal/exporter"
 )
+
+type resolvedStartOptions struct {
+	server     exporter.ServerConfig
+	collectors CollectorOptions
+	cacheTTL   time.Duration
+}
+
+func resolveStartOptions(v *viper.Viper) (resolvedStartOptions, error) {
+	modeStr, err := getStrictString(v, "metrics-mode")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+	mode := exporter.MetricsMode(modeStr)
+	switch mode {
+	case exporter.MetricsModeV2, exporter.MetricsModeLegacy, exporter.MetricsModeBoth:
+	default:
+		return resolvedStartOptions{}, fmt.Errorf("invalid --metrics-mode %q (valid: v2, legacy, both)", modeStr)
+	}
+
+	metricsPath, err := getStrictString(v, "pattern")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+	if err := exporter.ValidateMetricsPath(metricsPath); err != nil {
+		return resolvedStartOptions{}, fmt.Errorf("invalid --pattern: %w", err)
+	}
+
+	listenAddr, err := getStrictString(v, "listen-address")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+	if listenAddr != "" {
+		if _, _, err := net.SplitHostPort(listenAddr); err != nil {
+			return resolvedStartOptions{}, fmt.Errorf("invalid --listen-address %q: %w", listenAddr, err)
+		}
+	}
+
+	port, err := getStrictInt(v, "port", 1, 65535)
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+
+	cacheTTL, err := getStrictDuration(v, "cache-ttl")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+
+	enabledList, err := getStrictString(v, "collectors")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+	enIOR, err := getStrictBool(v, "collector-ioreport")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+	enGUI, err := getStrictBool(v, "collector-gui")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+	guiExportUser, err := getStrictBool(v, "gui-export-user")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+	smcAll, err := getStrictBool(v, "smc-discover-all")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+	hidForce, err := getStrictBool(v, "hid-force")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+	incGo, err := getStrictBool(v, "include-go-metrics")
+	if err != nil {
+		return resolvedStartOptions{}, err
+	}
+
+	return resolvedStartOptions{
+		cacheTTL: cacheTTL,
+		collectors: CollectorOptions{
+			EnabledList:    enabledList,
+			EnableIOReport: enIOR,
+			EnableGUI:      enGUI,
+			GUIExportUser:  guiExportUser,
+			SMCDiscoverAll: smcAll,
+			HIDForce:       hidForce,
+		},
+		server: exporter.ServerConfig{
+			ListenAddress:  listenAddr,
+			Port:           port,
+			MetricsPath:    metricsPath,
+			MetricsMode:    mode,
+			IncludeGoStats: incGo,
+			Build:          buildInfo,
+			Logger:         logger,
+		},
+	}, nil
+}
 
 var startCmd = &cobra.Command{
 	Use:   "start",
@@ -19,42 +118,18 @@ var startCmd = &cobra.Command{
 			return err
 		}
 
-		modeStr := v.GetString("metrics-mode")
-		mode := exporter.MetricsMode(modeStr)
-		switch mode {
-		case exporter.MetricsModeV2, exporter.MetricsModeLegacy, exporter.MetricsModeBoth:
-		default:
-			return fmt.Errorf("invalid --metrics-mode %q (valid: v2, legacy, both)", modeStr)
-		}
-
-		metricsPath := v.GetString("pattern")
-		if err := exporter.ValidateMetricsPath(metricsPath); err != nil {
-			return fmt.Errorf("invalid --pattern: %w", err)
-		}
-
-		cols, err := buildCollectors(CollectorOptions{
-			EnabledList:    v.GetString("collectors"),
-			EnableIOReport: v.GetBool("collector-ioreport"),
-			EnableGUI:      v.GetBool("collector-gui"),
-			GUIExportUser:  v.GetBool("gui-export-user"),
-			SMCDiscoverAll: v.GetBool("smc-discover-all"),
-			HIDForce:       v.GetBool("hid-force"),
-		})
+		opts, err := resolveStartOptions(v)
 		if err != nil {
 			return err
 		}
 
-		engine := exporter.NewEngine(cols, v.GetDuration("cache-ttl"), logger)
+		cols, err := buildCollectors(opts.collectors)
+		if err != nil {
+			return err
+		}
 
-		return exporter.Serve(context.Background(), engine, exporter.ServerConfig{
-			ListenAddress:  v.GetString("listen-address"),
-			Port:           v.GetInt("port"),
-			MetricsPath:    metricsPath,
-			MetricsMode:    mode,
-			IncludeGoStats: v.GetBool("include-go-metrics"),
-			Build:          buildInfo,
-			Logger:         logger,
-		})
+		engine := exporter.NewEngine(cols, opts.cacheTTL, logger)
+		return exporter.Serve(context.Background(), engine, opts.server)
 	},
 }
 

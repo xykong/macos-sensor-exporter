@@ -7,8 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sync/singleflight"
-
 	"github.com/xykong/macos-sensor-exporter/internal/model"
 	"github.com/xykong/macos-sensor-exporter/internal/platform"
 )
@@ -40,9 +38,18 @@ type PublishedSnapshot struct {
 	Generation   uint64
 }
 
-// Engine orchestrates all enabled collectors with singleflight deduplication,
+// scrapeFlight represents one in-flight hardware acquisition shared across callers via a
+// single broadcast done channel (O(1) memory regardless of waiter count or timeout waves).
+type scrapeFlight struct {
+	done     chan struct{}
+	deadline time.Time
+	pub      *PublishedSnapshot
+	err      error
+}
+
+// Engine orchestrates all enabled collectors with O(1) single-channel flight coalescing,
 // caller-independent bounded acquisitions, generation-consistent TTL caching,
-// per-collector error isolation, and bounded graceful shutdown.
+// per-collector error isolation, and once-only bounded graceful shutdown.
 type Engine struct {
 	collectors     []model.Collector
 	cacheTTL       time.Duration
@@ -52,12 +59,12 @@ type Engine struct {
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
 
-	sf singleflight.Group
-
 	mu           sync.Mutex
 	closing      bool
-	closed       bool
+	activeFlight *scrapeFlight
 	inFlightWG   sync.WaitGroup
+	closeOnce    sync.Once
+	closeDone    chan struct{}
 	cached       *PublishedSnapshot
 	cachedAt     time.Time
 	generation   uint64
@@ -78,6 +85,7 @@ func NewEngine(collectors []model.Collector, cacheTTL time.Duration, logger *slo
 		logger:         logger,
 		rootCtx:        rootCtx,
 		rootCancel:     rootCancel,
+		closeDone:      make(chan struct{}),
 		droppedTotal:   make(map[string]uint64, len(collectors)),
 	}
 }
@@ -100,143 +108,150 @@ func (e *Engine) BeginShutdown() {
 	e.rootCancel()
 }
 
-// Close stops new work, waits up to defaultCloseTimeout for active acquisitions to drain,
-// and closes every collector implementing Closer strictly after the last user finishes.
+// Close stops new work, waits up to defaultCloseTimeout for active acquisitions and
+// collector cleanup to complete, and ensures every Closer runs at most once.
 func (e *Engine) Close() {
 	_ = e.CloseWithTimeout(defaultCloseTimeout)
 }
 
-// CloseWithTimeout stops new work, cancels active Go-level loops, drains in-flight
-// acquisitions up to timeout, and closes all Closer collectors once drained.
-// If a native C call remains blocked past timeout, collector closure is deferred to
-// a background completion watcher so shutdown still returns within bounded time.
+// CloseWithTimeout stops new work, cancels Go-level loops, and starts a single shared
+// drain-and-close goroutine under sync.Once. Both draining and Closer.Close() are bounded
+// by timeout; concurrent or retried calls share the same completion channel and never
+// invoke Closer.Close() more than once.
 func (e *Engine) CloseWithTimeout(timeout time.Duration) error {
 	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return nil
-	}
 	e.closing = true
 	e.mu.Unlock()
 
 	e.rootCancel()
 
-	done := make(chan struct{})
-	go func() {
-		e.inFlightWG.Wait()
-		close(done)
-	}()
-
-	closeAll := func() {
-		for _, col := range e.collectors {
-			if cl, ok := col.(Closer); ok {
-				cl.Close()
+	e.closeOnce.Do(func() {
+		go func() {
+			e.inFlightWG.Wait()
+			for _, col := range e.collectors {
+				if cl, ok := col.(Closer); ok {
+					cl.Close()
+				}
 			}
-		}
-		e.mu.Lock()
-		e.closed = true
-		e.mu.Unlock()
-	}
+			close(e.closeDone)
+		}()
+	})
 
 	if timeout <= 0 {
 		timeout = defaultCloseTimeout
 	}
 
 	select {
-	case <-done:
-		closeAll()
+	case <-e.closeDone:
 		return nil
 	case <-time.After(timeout):
-		e.logger.Warn("engine shutdown drain timed out waiting for blocked collector; deferring close", "timeout", timeout)
-		go func() {
-			<-done
-			closeAll()
-		}()
-		return fmt.Errorf("engine close drain timed out after %s", timeout)
+		e.logger.Warn("engine shutdown timed out waiting for drain/close; cleanup continues once unblocked", "timeout", timeout)
+		return fmt.Errorf("engine close timed out after %s", timeout)
 	}
 }
 
 // CollectSnapshot returns an immutable generation-consistent snapshot bundle.
-// Concurrent callers coalesce onto a single bounded engine-owned acquisition via DoChan,
-// so canceling one caller's context unblocks only that caller without aborting other waiters
-// or caching canceled generations.
+// Concurrent callers share one broadcast done channel (O(1) memory, zero retained waiter slices).
+// If an active native acquisition stalls past its deadline, subsequent callers fail immediately
+// with context.DeadlineExceeded without stacking waiters or starting overlapping native calls;
+// normal service resumes automatically as soon as the stalled call returns.
 func (e *Engine) CollectSnapshot(ctx context.Context) (*PublishedSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
+	now := time.Now()
 	e.mu.Lock()
 	if e.closing {
 		e.mu.Unlock()
 		return nil, context.Canceled
 	}
-	if e.cacheTTL > 0 && e.cached != nil && time.Since(e.cachedAt) < e.cacheTTL {
+	if e.cacheTTL > 0 && e.cached != nil && now.Sub(e.cachedAt) < e.cacheTTL {
 		pub := e.cached
 		e.mu.Unlock()
 		return pub, nil
 	}
+	if e.activeFlight != nil {
+		f := e.activeFlight
+		if now.After(f.deadline) {
+			// Flight exceeded its bounded acquisition deadline (e.g. blocked native C call).
+			// Refuse new waiters immediately without starting overlapping C calls.
+			e.mu.Unlock()
+			return nil, context.DeadlineExceeded
+		}
+		e.mu.Unlock()
+		select {
+		case <-f.done:
+			return f.pub, f.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	acqTimeout := e.acquireTimeout
+	if acqTimeout <= 0 {
+		acqTimeout = defaultAcquireTimeout
+	}
+	f := &scrapeFlight{
+		done:     make(chan struct{}),
+		deadline: now.Add(acqTimeout),
+	}
+	e.activeFlight = f
+	e.inFlightWG.Add(1)
 	e.mu.Unlock()
 
-	ch := e.sf.DoChan("scrape", func() (any, error) {
-		e.mu.Lock()
-		if e.closing {
-			e.mu.Unlock()
-			return nil, context.Canceled
-		}
-		// Recheck TTL inside the flight to avoid redundant scrapes after a paused miss.
-		if e.cacheTTL > 0 && e.cached != nil && time.Since(e.cachedAt) < e.cacheTTL {
-			pub := e.cached
-			e.mu.Unlock()
-			return pub, nil
-		}
-		acqTimeout := e.acquireTimeout
-		if acqTimeout <= 0 {
-			acqTimeout = defaultAcquireTimeout
-		}
-		// Register active flight under mutex BEFORE releasing to eliminate any Close() race.
-		e.inFlightWG.Add(1)
-		e.mu.Unlock()
-		defer e.inFlightWG.Done()
-
-		acqCtx, cancel := context.WithTimeout(e.rootCtx, acqTimeout)
-		defer cancel()
-
-		snap := e.runAll(acqCtx)
-		if err := acqCtx.Err(); err != nil {
-			// Never publish or cache canceled or timed-out partial generations.
-			return nil, err
-		}
-
-		e.mu.Lock()
-		e.generation++
-		e.scrapesTotal++
-		snap.Generation = e.generation
-		for _, st := range snap.Collectors {
-			e.droppedTotal[st.Name] += st.DroppedReadings
-		}
-		pub := &PublishedSnapshot{
-			Snapshot:     snap,
-			DroppedTotal: e.copyDropsLocked(),
-			ScrapesTotal: e.scrapesTotal,
-			Generation:   e.generation,
-		}
-		if !e.closing {
-			e.cached = pub
-			e.cachedAt = time.Now()
-		}
-		e.mu.Unlock()
-		return pub, nil
-	})
+	go e.runFlight(f, acqTimeout)
 
 	select {
+	case <-f.done:
+		return f.pub, f.err
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return nil, res.Err
-		}
-		return res.Val.(*PublishedSnapshot), nil
 	}
+}
+
+func (e *Engine) runFlight(f *scrapeFlight, acqTimeout time.Duration) {
+	defer e.inFlightWG.Done()
+
+	acqCtx, cancel := context.WithTimeout(e.rootCtx, acqTimeout)
+	defer cancel()
+
+	snap := e.runAll(acqCtx)
+
+	e.mu.Lock()
+	if err := acqCtx.Err(); err != nil {
+		// Never publish or cache canceled or timed-out partial generations.
+		f.err = err
+		if e.activeFlight == f {
+			e.activeFlight = nil
+		}
+		e.mu.Unlock()
+		close(f.done)
+		return
+	}
+
+	e.generation++
+	e.scrapesTotal++
+	snap.Generation = e.generation
+	for _, st := range snap.Collectors {
+		e.droppedTotal[st.Name] += st.DroppedReadings
+	}
+	pub := &PublishedSnapshot{
+		Snapshot:     snap,
+		DroppedTotal: e.copyDropsLocked(),
+		ScrapesTotal: e.scrapesTotal,
+		Generation:   e.generation,
+	}
+	if !e.closing {
+		e.cached = pub
+		e.cachedAt = time.Now()
+	}
+	f.pub = pub
+	if e.activeFlight == f {
+		e.activeFlight = nil
+	}
+	e.mu.Unlock()
+	close(f.done)
 }
 
 func (e *Engine) copyDropsLocked() map[string]uint64 {

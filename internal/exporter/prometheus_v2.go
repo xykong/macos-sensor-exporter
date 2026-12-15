@@ -21,9 +21,11 @@ const (
 	MetricsModeBoth   MetricsMode = "both"
 )
 
-// RegisterCollectors registers the appropriate Prometheus collector(s) on reg for mode.
-// Splitting the checked V2Collector and unchecked LegacyCollector satisfies
-// prometheus.NewPedanticRegistry() cleanly in v2, legacy, and both modes.
+// RegisterCollectors registers the appropriate Prometheus collector on reg for mode:
+//   - v2:     strictly checked V2Collector (static Descs, zero DescribeByCollect)
+//   - legacy: unchecked LegacyCollector
+//   - both:   single unchecked BothCollector acquiring one snapshot per gather so v2
+//     and legacy series always share the exact same generation even when cacheTTL==0.
 func RegisterCollectors(reg prometheus.Registerer, engine *Engine, mode MetricsMode, build BuildInfo) error {
 	switch mode {
 	case MetricsModeV2:
@@ -31,13 +33,38 @@ func RegisterCollectors(reg prometheus.Registerer, engine *Engine, mode MetricsM
 	case MetricsModeLegacy:
 		return reg.Register(NewLegacyCollector(engine))
 	case MetricsModeBoth:
-		if err := reg.Register(NewV2Collector(engine, build)); err != nil {
-			return err
-		}
-		return reg.Register(NewLegacyCollector(engine))
+		return reg.Register(NewBothCollector(engine, build))
 	default:
 		return fmt.Errorf("unsupported metrics mode %q", mode)
 	}
+}
+
+// BothCollector is an unchecked composite collector that acquires a single PublishedSnapshot
+// per gather and emits both v2 and legacy metrics from that exact same generation.
+type BothCollector struct {
+	v2 *V2Collector
+}
+
+// NewBothCollector constructs a single-acquire composite collector for --metrics-mode=both.
+func NewBothCollector(engine *Engine, build BuildInfo) *BothCollector {
+	return &BothCollector{v2: NewV2Collector(engine, build)}
+}
+
+// Describe intentionally sends no descriptors so Prometheus treats BothCollector as unchecked.
+func (c *BothCollector) Describe(_ chan<- *prometheus.Desc) {}
+
+// Collect acquires one coherent snapshot and emits both v2 and legacy families from it.
+func (c *BothCollector) Collect(ch chan<- prometheus.Metric) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	pub, err := c.v2.engine.CollectSnapshot(ctx)
+	if err != nil {
+		ch <- prometheus.NewInvalidMetric(c.v2.descScrapesTotal, err)
+		return
+	}
+	c.v2.emitV2(ch, pub)
+	emitLegacy(ch, pub.Snapshot)
 }
 
 // V2Collector is a strictly checked Prometheus collector exposing the v2 metric schema
@@ -316,7 +343,7 @@ func NewV2Collector(engine *Engine, build BuildInfo) *V2Collector {
 		),
 		descIOREnergyJoules: prometheus.NewDesc(
 			"macos_ioreport_energy_joules_total",
-			"Cumulative energy reported by libIOReport Energy Model in joules (active non-frozen channels only).",
+			"Cumulative positive energy reported by libIOReport Energy Model in joules.",
 			[]string{"subsystem", "channel"}, nil,
 		),
 		descIORPowerWatts: prometheus.NewDesc(
@@ -326,7 +353,7 @@ func NewV2Collector(engine *Engine, build BuildInfo) *V2Collector {
 		),
 		descIOROverflow: prometheus.NewDesc(
 			"macos_ioreport_energy_overflow_channels",
-			"Number of active libIOReport energy channels dropped due to buffer capacity in the latest scrape.",
+			"Number of unique positive libIOReport energy channels dropped due to buffer capacity in the latest scrape.",
 			nil, nil,
 		),
 		descIORUVWarnTotal: prometheus.NewDesc(
@@ -341,12 +368,12 @@ func NewV2Collector(engine *Engine, build BuildInfo) *V2Collector {
 		),
 		descIORCLTMThrottled: prometheus.NewDesc(
 			"macos_ioreport_gpu_cltm_throttled_ticks_total",
-			"Cumulative GPU CLTM thermal clamping residency ticks across non-nominal clamp states.",
+			"Cumulative GPU CLTM thermal clamping residency ticks across verified clamp states (excluding OFF and NO_CLTM).",
 			nil, nil,
 		),
 		descIORCLTMActive: prometheus.NewDesc(
 			"macos_ioreport_gpu_cltm_throttling_active",
-			"Whether GPU CLTM thermal clamping residency increased during the last scrape interval (1) or not (0).",
+			"Whether verified GPU CLTM thermal clamping residency increased during the last scrape interval (1) or not (0).",
 			nil, nil,
 		),
 		descGUISessionActive: prometheus.NewDesc(
@@ -361,12 +388,12 @@ func NewV2Collector(engine *Engine, build BuildInfo) *V2Collector {
 		),
 		descGUIOnConsole: prometheus.NewDesc(
 			"macos_gui_session_on_console",
-			"Whether the exporter process session is attached to the active Quartz console (1) or not (0).",
+			"Whether the exporter caller session is attached to the active Quartz console (1) or not (0).",
 			nil, nil,
 		),
 		descGUILoginDone: prometheus.NewDesc(
 			"macos_gui_session_login_done",
-			"Whether the macOS Quartz GUI login sequence has completed (1) or not (0).",
+			"Whether the exporter caller Quartz GUI login sequence has completed (1) or not (0).",
 			nil, nil,
 		),
 		descScrapesTotal: prometheus.NewDesc(
@@ -474,7 +501,7 @@ func (c *V2Collector) Describe(ch chan<- *prometheus.Desc) {
 	}
 }
 
-// Collect scrapes all enabled collectors (coalesced via singleflight) and emits v2 metrics.
+// Collect scrapes all enabled collectors (coalesced via single flight) and emits v2 metrics.
 func (c *V2Collector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -582,7 +609,7 @@ func (c *V2Collector) emitV2(ch chan<- prometheus.Metric, pub *PublishedSnapshot
 		emit("therm_info", c.descThermalInfo, prometheus.GaugeValue, 1, snap.Thermal.LevelName)
 	}
 
-	// GPUs (keyed by stable IORegistry entry ID to prevent counter splice on hot-plug)
+	// GPUs (keyed by stable IORegistry entry ID; counters omitted if no stable ID exists)
 	for _, g := range snap.GPUs {
 		gid := g.ID
 		if gid == "" {
@@ -603,12 +630,12 @@ func (c *V2Collector) emitV2(ch chan<- prometheus.Metric, pub *PublishedSnapshot
 		if g.HasInUseMemory {
 			emit("gpu_mem_u_"+gid, c.descGPUMemBytes, prometheus.GaugeValue, g.InUseMemoryBytes, gid, g.Model, "in_use")
 		}
-		if g.HasRecoveryCount {
+		if g.HasRecoveryCount && g.HasStableID {
 			emit("gpu_rec_"+gid, c.descGPURecoveries, prometheus.CounterValue, float64(g.RecoveryCount), gid, g.Model)
 		}
 	}
 
-	// Battery (only emitted when present, with strict per-field validity)
+	// Battery (only emitted when present, with strict independent per-field validity)
 	if snap.Battery.Present {
 		b := snap.Battery
 		if b.HasHealthRatio {
@@ -635,25 +662,25 @@ func (c *V2Collector) emitV2(ch chan<- prometheus.Metric, pub *PublishedSnapshot
 		if b.HasIsCharging {
 			emit("bat_chg", c.descBatteryCharging, prometheus.GaugeValue, boolToFloat(b.IsCharging))
 		}
-		if b.HasAdapter {
+		if b.HasAdapterWatts {
 			emit("adap_w", c.descAdapterWatts, prometheus.GaugeValue, b.AdapterWatts)
-			if b.AdapterVolts > 0 {
-				emit("adap_v", c.descAdapterVolts, prometheus.GaugeValue, b.AdapterVolts)
-			}
-			if b.AdapterAmperes > 0 {
-				emit("adap_a", c.descAdapterAmperes, prometheus.GaugeValue, b.AdapterAmperes)
-			}
+		}
+		if b.HasAdapterVolts {
+			emit("adap_v", c.descAdapterVolts, prometheus.GaugeValue, b.AdapterVolts)
+		}
+		if b.HasAdapterAmperes {
+			emit("adap_a", c.descAdapterAmperes, prometheus.GaugeValue, b.AdapterAmperes)
 		}
 	}
 
-	// Storage & NVMe SMART (keyed by stable IORegistry ID + per-field validity)
+	// Storage & NVMe SMART (keyed by stable IORegistry ID; counters require HasStableID)
 	for _, s := range snap.Storage {
 		sid := s.ID
 		if sid == "" {
 			sid = s.Device
 		}
 		dk := sid + "|" + s.Device + "|" + s.Model
-		if s.HasIOStats {
+		if s.HasIOStats && s.HasStableID {
 			if s.HasBytesRead {
 				emit("st_br_"+dk, c.descStorageBytes, prometheus.CounterValue, float64(s.BytesReadTotal), sid, s.Device, s.Model, "read")
 			}
@@ -687,15 +714,17 @@ func (c *V2Collector) emitV2(ch chan<- prometheus.Metric, pub *PublishedSnapshot
 			emit("nv_st_"+dk, c.descNVMeSpareThresh, prometheus.GaugeValue, s.SpareThresholdRatio, sid, s.Device, s.Model)
 			emit("nv_u_"+dk, c.descNVMeUsed, prometheus.GaugeValue, s.PercentageUsedRatio, sid, s.Device, s.Model)
 			emit("nv_cw_"+dk, c.descNVMeCritWarn, prometheus.GaugeValue, float64(s.CriticalWarning), sid, s.Device, s.Model)
-			emit("nv_me_"+dk, c.descNVMeMediaErrors, prometheus.CounterValue, s.MediaErrorsTotal, sid, s.Device, s.Model)
-			emit("nv_dr_"+dk, c.descNVMeDataBytes, prometheus.CounterValue, s.DataBytesReadTotal, sid, s.Device, s.Model, "read")
-			emit("nv_dw_"+dk, c.descNVMeDataBytes, prometheus.CounterValue, s.DataBytesWrittenTotal, sid, s.Device, s.Model, "write")
-			emit("nv_po_"+dk, c.descNVMePowerOnSec, prometheus.CounterValue, s.PowerOnHoursTotal*3600.0, sid, s.Device, s.Model)
-			emit("nv_us_"+dk, c.descNVMeUnsafeSD, prometheus.CounterValue, s.UnsafeShutdownsTotal, sid, s.Device, s.Model)
+			if s.HasStableID {
+				emit("nv_me_"+dk, c.descNVMeMediaErrors, prometheus.CounterValue, s.MediaErrorsTotal, sid, s.Device, s.Model)
+				emit("nv_dr_"+dk, c.descNVMeDataBytes, prometheus.CounterValue, s.DataBytesReadTotal, sid, s.Device, s.Model, "read")
+				emit("nv_dw_"+dk, c.descNVMeDataBytes, prometheus.CounterValue, s.DataBytesWrittenTotal, sid, s.Device, s.Model, "write")
+				emit("nv_po_"+dk, c.descNVMePowerOnSec, prometheus.CounterValue, s.PowerOnHoursTotal*3600.0, sid, s.Device, s.Model)
+				emit("nv_us_"+dk, c.descNVMeUnsafeSD, prometheus.CounterValue, s.UnsafeShutdownsTotal, sid, s.Device, s.Model)
+			}
 		}
 	}
 
-	// Opt-in IOReport (per-field throttle validity + interval CLTM + overflow count)
+	// Opt-in IOReport (per-field throttle validity + verified clamp CLTM + overflow count)
 	if snap.IOReport.Available {
 		emit("ior_ovf", c.descIOROverflow, prometheus.GaugeValue, float64(snap.IOReport.OverflowCount))
 		for _, chData := range snap.IOReport.Energy {
@@ -720,15 +749,17 @@ func (c *V2Collector) emitV2(ch chan<- prometheus.Metric, pub *PublishedSnapshot
 		}
 	}
 
-	// Opt-in GUI session (omits Quartz flags when outside a GUI session; username is opt-in)
+	// Opt-in GUI session (per-field Quartz validity; username/UID opt-in only)
 	if snap.GUISession.Available {
 		emit("gui_act", c.descGUISessionActive, prometheus.GaugeValue, boolToFloat(snap.GUISession.Active))
-		if snap.GUISession.ExportUser && snap.GUISession.HasConsoleUser {
+		if snap.GUISession.ExportUser && snap.GUISession.HasConsoleUser && snap.GUISession.ConsoleUser != "" {
 			emit("gui_usr", c.descGUISessionUser, prometheus.GaugeValue, 1,
 				snap.GUISession.ConsoleUser, strconv.FormatUint(uint64(snap.GUISession.ConsoleUID), 10))
 		}
-		if snap.GUISession.HasCGSession {
+		if snap.GUISession.HasOnConsole {
 			emit("gui_con", c.descGUIOnConsole, prometheus.GaugeValue, boolToFloat(snap.GUISession.OnConsole))
+		}
+		if snap.GUISession.HasLoginDone {
 			emit("gui_log", c.descGUILoginDone, prometheus.GaugeValue, boolToFloat(snap.GUISession.LoginDone))
 		}
 	}

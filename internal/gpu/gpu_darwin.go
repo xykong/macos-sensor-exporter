@@ -29,16 +29,21 @@ func (c *Collector) Collect(_ context.Context, snap *model.Snapshot) (uint64, er
 	var raw [C.MSE_MAX_GPUS]C.mse_gpu_entry_t
 	var truncated C.int
 	n := int(C.mse_gpu_collect(&raw[0], &truncated))
+	if n < 0 {
+		return 0, fmt.Errorf("failed to enumerate IOAccelerator services")
+	}
 	snap.GPUTrunc = truncated != 0
 
 	for i := range n {
 		r := raw[i]
+		hasStableID := uint64(r.registry_id) != 0
 		id := fmt.Sprintf("0x%x", uint64(r.registry_id))
-		if uint64(r.registry_id) == 0 {
+		if !hasStableID {
 			id = fmt.Sprintf("idx_%d", i)
 		}
 		snap.GPUs = append(snap.GPUs, model.GPUInfo{
 			ID:                   id,
+			HasStableID:          hasStableID,
 			Index:                i,
 			Model:                strings.ToValidUTF8(strings.TrimSpace(C.GoString(&r.model[0])), "?"),
 			DeviceUtilization:    float64(r.device_util_pct) / 100.0,

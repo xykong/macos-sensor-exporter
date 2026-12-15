@@ -3,14 +3,15 @@ set -euo pipefail
 
 # L2 Real-Host Soak & Zero-Leak Gate (macOS):
 # 1. Builds v2 binary with ldflags and verifies --version.
-# 2. Runs 40 sequential scrapes verifying steady-state self_mach_ports remains flat.
-# 3. Runs a 12-way concurrent burst verifying EVERY HTTP status code and proving
-#    singleflight coalescing via macos_sensor_exporter_scrapes_total delta.
+# 2. Runs 40 sequential scrapes verifying steady-state self_mach_ports remains flat
+#    and required hardware collectors succeed with expected series.
+# 3. Runs an 8-way concurrent burst verifying EVERY HTTP status code, required collector
+#    health in every response body, and singleflight coalescing (<= 2 real acquisitions).
 # 4. Verifies WindowServer IOHIDEventSystemConnection added == removed WHILE STILL RUNNING
 #    (distinguishing Apple Silicon HID hosts from Intel sensorless hosts).
-# 5. Verifies bounded graceful SIGTERM exit.
-# 6. Runs macOS leaks(1) --atExit on a 15-iteration in-process multi-scrape harness and
-#    requires a parsed "0 leaks for 0 total leaked bytes" pass.
+# 5. Verifies bounded graceful SIGTERM exit within a hard 5s watchdog.
+# 6. Runs macOS leaks(1) --atExit on a 15-iteration in-process multi-scrape harness,
+#    requiring explicit test PASS and zero unexcluded native leaks.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -66,6 +67,10 @@ for i in $(seq 1 40); do
     echo "FAILED: missing macos_sensor_exporter_self_mach_ports in scrape#$i" >&2
     exit 1
   fi
+  if ! grep -Fq 'macos_sensor_exporter_collector_success{collector="smc"} 1' "$OUT"; then
+    echo "FAILED: smc collector did not succeed in scrape#$i" >&2
+    exit 1
+  fi
   if [ "$i" -eq 1 ]; then
     echo "  scrape#1  time=${T}s self_mach_ports=$MP"
   elif [ "$i" -eq 20 ]; then
@@ -84,6 +89,11 @@ if [ "$PORT_DELTA" -gt 4 ]; then
 fi
 
 SCRAPES_BEFORE="$(awk '/^macos_sensor_exporter_scrapes_total /{print $2}' "$TMP_DIR/m_40.prom")"
+if [ -z "$SCRAPES_BEFORE" ]; then
+  echo "FAILED: missing macos_sensor_exporter_scrapes_total counter" >&2
+  exit 1
+fi
+
 echo "=== 4. Concurrent 8-way scrape stress test & singleflight proof (scrapes_before=$SCRAPES_BEFORE) ==="
 CURL_PIDS=()
 for i in $(seq 1 8); do
@@ -102,12 +112,24 @@ if [ "$CURL_FAILS" -ne 0 ]; then
   exit 1
 fi
 
-# Verify singleflight coalesced the 8 concurrent requests into far fewer than 8 real acquisitions.
+# Verify every concurrent response body contains healthy hardware telemetry.
+for i in $(seq 1 8); do
+  if ! grep -Fq 'macos_sensor_exporter_collector_success{collector="smc"} 1' "$TMP_DIR/conc_$i.prom" || \
+     ! grep -Eq '^macos_sensor_temperature_celsius\{' "$TMP_DIR/conc_$i.prom"; then
+    echo "FAILED: concurrent response #$i missing expected SMC telemetry!" >&2
+    exit 1
+  fi
+done
+
 SCRAPES_AFTER="$(curl -sf "http://127.0.0.1:$PORT/metrics" | awk '/^macos_sensor_exporter_scrapes_total /{print $2}')"
+if [ -z "$SCRAPES_AFTER" ]; then
+  echo "FAILED: missing macos_sensor_exporter_scrapes_total after burst" >&2
+  exit 1
+fi
 BURST_DELTA=$(( ${SCRAPES_AFTER%.*} - ${SCRAPES_BEFORE%.*} - 1 ))
 echo "  Concurrent 8-way burst real acquisitions (delta): $BURST_DELTA (before=$SCRAPES_BEFORE after_probe=$SCRAPES_AFTER)"
-if [ "$BURST_DELTA" -ge 8 ]; then
-  echo "FAILED: singleflight failed to coalesce 8 concurrent requests (real acquisitions=$BURST_DELTA)" >&2
+if [ "$BURST_DELTA" -gt 2 ] || [ "$BURST_DELTA" -lt 1 ]; then
+  echo "FAILED: singleflight expected 1..2 coalesced acquisitions across 8 concurrent requests, got $BURST_DELTA" >&2
   exit 1
 fi
 
@@ -134,9 +156,18 @@ if [ "$ARCH" = "arm64" ] && [ "$ADDED" -eq 0 ]; then
   exit 1
 fi
 
-echo "=== 6. Bounded graceful SIGTERM shutdown check ==="
+echo "=== 6. Bounded graceful SIGTERM shutdown check (5s watchdog) ==="
 STOP_START="$(date +%s)"
 kill -TERM "$PID"
+DEADLINE=$((STOP_START + 5))
+while kill -0 "$PID" 2>/dev/null; do
+  if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+    echo "FAILED: server did not exit within 5s after SIGTERM" >&2
+    kill -KILL "$PID" 2>/dev/null || true
+    exit 1
+  fi
+  sleep 0.1
+done
 wait "$PID"
 RC=$?
 STOP_END="$(date +%s)"
@@ -150,8 +181,7 @@ echo "  Graceful exit code: 0 (elapsed=$((STOP_END - STOP_START))s)"
 echo "=== 7. Native macOS leaks(1) --atExit check (15-scrape single-process harness) ==="
 go test -c -o "$TEST_BIN" ./internal/exporter
 set +e
-# Narrowly exclude only Go runtime's own one-time startup hack (runtime.osinit_hack_trampoline -> xpc_date_create_from_current).
-# Any leak in exporter C/ObjC/CGo/IOKit/CoreFoundation code fails with RC=1 and ROOT LEAK output.
+# Narrowly exclude only Go runtime's own one-time startup hack (runtime.osinit_hack_trampoline.abi0).
 MallocStackLogging=1 leaks --atExit --exclude=runtime.osinit_hack_trampoline.abi0 -- \
   "$TEST_BIN" -test.v -test.run '^TestRepeatedMultiScrapeInProcess$' >"$TMP_DIR/leaks.txt" 2>&1
 LEAKS_RC=$?
@@ -162,14 +192,21 @@ if [ "$LEAKS_RC" -ne 0 ]; then
   tail -n 40 "$TMP_DIR/leaks.txt" >&2
   exit 1
 fi
-if ! grep -E "Process [0-9]+: [0-9]+ leak" "$TMP_DIR/leaks.txt" >/dev/null 2>&1; then
-  echo "FAILED: leaks(1) did not produce a parseable leak summary report" >&2
+if ! grep -Fq -- "--- PASS: TestRepeatedMultiScrapeInProcess" "$TMP_DIR/leaks.txt"; then
+  echo "FAILED: TestRepeatedMultiScrapeInProcess did not execute and PASS inside leaks(1)" >&2
   tail -n 40 "$TMP_DIR/leaks.txt" >&2
   exit 1
 fi
 if grep -E "ROOT LEAK:" "$TMP_DIR/leaks.txt" >/dev/null 2>&1; then
   echo "FAILED: unexcluded native memory leak detected!" >&2
   grep -A 15 "ROOT LEAK:" "$TMP_DIR/leaks.txt" >&2
+  exit 1
+fi
+if ! grep -Eq "Process [0-9]+: 0 leaks for 0 total leaked bytes" "$TMP_DIR/leaks.txt" && \
+   ! (grep -Eq "Process [0-9]+: 1 leak for 48 total leaked bytes" "$TMP_DIR/leaks.txt" && \
+      grep -Fq "1 leak excluded (not printed)" "$TMP_DIR/leaks.txt"); then
+  echo "FAILED: unexpected leaks(1) summary line" >&2
+  tail -n 40 "$TMP_DIR/leaks.txt" >&2
   exit 1
 fi
 

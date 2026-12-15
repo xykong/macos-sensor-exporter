@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -42,7 +44,7 @@ macOS and Apple Silicon / Intel hardware telemetry:
   battery & USB-C PD power, NVMe SMART & storage I/O, optional IOReport
   energy/throttling, and optional GUI session health.`,
 	PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
-		return initLogger()
+		return configureLogger(verbose, logFormat)
 	},
 }
 
@@ -58,26 +60,26 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&logFormat, "log-format", "text", "log format: text or json")
 }
 
-func initLogger() error {
+func configureLogger(isVerbose bool, format string) error {
 	level := slog.LevelInfo
-	if verbose {
+	if isVerbose {
 		level = slog.LevelDebug
 	}
 	opts := &slog.HandlerOptions{Level: level}
-	switch logFormat {
+	switch format {
 	case "text", "":
 		logger = slog.New(slog.NewTextHandler(os.Stderr, opts))
 	case "json":
 		logger = slog.New(slog.NewJSONHandler(os.Stderr, opts))
 	default:
-		return fmt.Errorf("invalid --log-format %q (valid: text, json)", logFormat)
+		return fmt.Errorf("invalid --log-format %q (valid: text, json)", format)
 	}
 	slog.SetDefault(logger)
 	return nil
 }
 
-// loadCommandConfig constructs an isolated Viper instance bound to cmd's flags with
-// precedence: changed CLI flag > MACOS_SENSOR_* env var > config file > flag default.
+// loadCommandConfig constructs an isolated Viper instance bound to cmd's local and
+// inherited flags with precedence: changed CLI flag > MACOS_SENSOR_* env var > config file > default.
 // Unreadable or malformed explicit --config files fail fast instead of falling back silently.
 func loadCommandConfig(cmd *cobra.Command, explicitConfig string) (*viper.Viper, error) {
 	v := viper.New()
@@ -90,7 +92,6 @@ func loadCommandConfig(cmd *cobra.Command, explicitConfig string) (*viper.Viper,
 		if err := v.ReadInConfig(); err != nil {
 			return nil, fmt.Errorf("failed to read config file %q: %w", explicitConfig, err)
 		}
-		logger.Info("loaded config file", "path", v.ConfigFileUsed())
 	} else {
 		if home, err := os.UserHomeDir(); err == nil {
 			v.AddConfigPath(home)
@@ -103,8 +104,6 @@ func loadCommandConfig(cmd *cobra.Command, explicitConfig string) (*viper.Viper,
 			if !errors.As(err, &notFound) {
 				return nil, fmt.Errorf("failed to read config file: %w", err)
 			}
-		} else {
-			logger.Info("loaded config file", "path", v.ConfigFileUsed())
 		}
 	}
 
@@ -112,7 +111,115 @@ func loadCommandConfig(cmd *cobra.Command, explicitConfig string) (*viper.Viper,
 		if err := v.BindPFlags(cmd.Flags()); err != nil {
 			return nil, fmt.Errorf("failed to bind command flags: %w", err)
 		}
+		if err := v.BindPFlags(cmd.InheritedFlags()); err != nil {
+			return nil, fmt.Errorf("failed to bind inherited flags: %w", err)
+		}
+	}
+
+	// Re-apply logger settings honoring full flag > env > config > default precedence.
+	vVerbose, err := getStrictBool(v, "verbose")
+	if err != nil {
+		return nil, err
+	}
+	vLogFormat, err := getStrictString(v, "log-format")
+	if err != nil {
+		return nil, err
+	}
+	if err := configureLogger(vVerbose, vLogFormat); err != nil {
+		return nil, err
+	}
+	if used := v.ConfigFileUsed(); used != "" {
+		logger.Info("loaded config file", "path", used)
 	}
 
 	return v, nil
+}
+
+// Strict typed accessors reject malformed YAML/env types (e.g. a YAML sequence for
+// listen-address or "invalid" for port/cache-ttl/bool) instead of silently coercing to zero.
+func getStrictString(v *viper.Viper, key string) (string, error) {
+	raw := v.Get(key)
+	if raw == nil {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("invalid %q value %v (type %T): expected string", key, raw, raw)
+	}
+	return s, nil
+}
+
+func getStrictInt(v *viper.Viper, key string, minVal, maxVal int) (int, error) {
+	raw := v.Get(key)
+	if raw == nil {
+		return 0, fmt.Errorf("missing required integer option %q", key)
+	}
+	var out int
+	switch val := raw.(type) {
+	case int:
+		out = val
+	case int64:
+		out = int(val)
+	case uint64:
+		out = int(val)
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil {
+			return 0, fmt.Errorf("invalid %q value %q: expected integer (%w)", key, val, err)
+		}
+		out = parsed
+	default:
+		return 0, fmt.Errorf("invalid %q value %v (type %T): expected integer", key, raw, raw)
+	}
+	if out < minVal || out > maxVal {
+		return 0, fmt.Errorf("invalid %q value %d: must be between %d and %d", key, out, minVal, maxVal)
+	}
+	return out, nil
+}
+
+func getStrictDuration(v *viper.Viper, key string) (time.Duration, error) {
+	raw := v.Get(key)
+	if raw == nil {
+		return 0, nil
+	}
+	var out time.Duration
+	switch val := raw.(type) {
+	case time.Duration:
+		out = val
+	case int:
+		out = time.Duration(val)
+	case int64:
+		out = time.Duration(val)
+	case string:
+		parsed, err := time.ParseDuration(strings.TrimSpace(val))
+		if err != nil {
+			return 0, fmt.Errorf("invalid %q value %q: expected Go duration (e.g. 1s, 500ms, 0s)", key, val)
+		}
+		out = parsed
+	default:
+		return 0, fmt.Errorf("invalid %q value %v (type %T): expected duration", key, raw, raw)
+	}
+	if out < 0 {
+		return 0, fmt.Errorf("invalid %q value %s: must be non-negative", key, out)
+	}
+	return out, nil
+}
+
+func getStrictBool(v *viper.Viper, key string) (bool, error) {
+	raw := v.Get(key)
+	if raw == nil {
+		return false, nil
+	}
+	switch val := raw.(type) {
+	case bool:
+		return val, nil
+	case string:
+		parsed, err := strconv.ParseBool(strings.TrimSpace(val))
+		if err != nil {
+			return false, fmt.Errorf("invalid %q value %q: expected boolean (true/false)", key, val)
+		}
+		return parsed, nil
+	default:
+		return false, fmt.Errorf("invalid %q value %v (type %T): expected boolean", key, raw, raw)
+	}
 }

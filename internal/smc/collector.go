@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/xykong/macos-sensor-exporter/internal/model"
@@ -21,11 +22,12 @@ import (
 
 const (
 	maxDiscoveredSMCKeys = 8192
-	maxFans              = 16
-	// Minimum active CPU temperature margin above 40.0 C before treating exact 40.0 C
-	// on Apple Silicon CPU Tp*/Te* keys as a power-gated sentinel.
-	gatedCPUMinActiveTemp = 45.0
-	gatedCPUMinActiveCnt  = 2
+	// Verified 4-byte AppleSMC fan key format (F0Ac..F9Ac) covers up to 10 fans.
+	maxFans = 10
+
+	smcIncompleteInitialBackoff = 15 * time.Second
+	smcIncompleteMaxBackoff     = 5 * time.Minute
+	smcPeriodicRefreshInterval  = 30 * time.Minute
 )
 
 type discoveredEntry struct {
@@ -34,17 +36,21 @@ type discoveredEntry struct {
 }
 
 // Collector reads hardware sensors from AppleSMC using dynamic key discovery
-// and a single open/close per scrape. Retries transient discovery failures and
-// invalidates stale inventories after repeated read failures.
+// and a single open/close per scrape. Retains the richest last-good inventory,
+// retries partial/incomplete scans with bounded backoff, and refreshes periodically
+// or after repeated degraded reads.
 type Collector struct {
 	discoverAll bool
 
-	mu                   sync.Mutex
-	discovered           bool
-	truncated            bool
-	consecutiveReadFails int
-	entries              []discoveredEntry
-	fanMetas             map[string]KeyMeta
+	mu                       sync.Mutex
+	discoveryComplete        bool
+	truncated                bool
+	nextRediscoverAt         time.Time
+	incompleteBackoff        time.Duration
+	consecutiveDegradedFails int
+	hadFans                  bool
+	entries                  []discoveredEntry
+	fanMetas                 map[string]KeyMeta
 }
 
 // NewCollector creates a clean-room AppleSMC collector.
@@ -58,9 +64,11 @@ func NewCollector(discoverAll bool) *Collector {
 func (c *Collector) Name() string         { return "smc" }
 func (c *Collector) DefaultEnabled() bool { return true }
 
-func readMeta(conn C.io_connect_t, key string) (KeyMeta, bool) {
+// readMeta separates kernel/transport errors (transportErr=true) from valid SMC non-zero
+// status codes on unsupported keys (transportErr=false, ok=false).
+func readMeta(conn C.io_connect_t, key string) (meta KeyMeta, ok bool, transportErr bool) {
 	if len(key) != 4 {
-		return KeyMeta{}, false
+		return KeyMeta{}, false, false
 	}
 	var ckey [4]C.char
 	for i := range 4 {
@@ -69,14 +77,17 @@ func readMeta(conn C.io_connect_t, key string) (KeyMeta, bool) {
 	var cmeta C.mse_smc_key_meta_t
 	var smcRes C.uint8_t
 	kr := C.mse_smc_read_key_info(conn, &ckey[0], &cmeta, &smcRes)
-	if kr != C.KERN_SUCCESS || smcRes != 0 || cmeta.data_size == 0 {
-		return KeyMeta{}, false
+	if kr != C.KERN_SUCCESS {
+		return KeyMeta{}, false, true
+	}
+	if smcRes != 0 || cmeta.data_size == 0 {
+		return KeyMeta{}, false, false
 	}
 	return KeyMeta{
 		Key:      key,
 		DataType: NormalizeType(C.GoString(&cmeta.data_type[0])),
 		DataSize: uint32(cmeta.data_size),
-	}, true
+	}, true, false
 }
 
 func readRawBytes(conn C.io_connect_t, meta KeyMeta) ([]byte, bool) {
@@ -95,8 +106,85 @@ func readRawBytes(conn C.io_connect_t, meta KeyMeta) ([]byte, bool) {
 	return C.GoBytes(unsafe.Pointer(&cval.bytes[0]), C.int(cval.data_size)), true
 }
 
-func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, fam platform.Family) error {
-	if c.discovered {
+func (c *Collector) shouldRunDiscoveryLocked(now time.Time) bool {
+	if len(c.entries) == 0 && len(c.fanMetas) == 0 {
+		return true
+	}
+	if c.nextRediscoverAt.IsZero() {
+		return !c.discoveryComplete
+	}
+	return !now.Before(c.nextRediscoverAt)
+}
+
+// applyDiscoveryResultLocked merges a discovery scan into Collector state while
+// preserving the richest last-good inventory against degraded partial scans.
+func (c *Collector) applyDiscoveryResultLocked(
+	newEntries []discoveredEntry,
+	newFans map[string]KeyMeta,
+	truncated bool,
+	indexErrors int,
+	metaErrors int,
+	now time.Time,
+) error {
+	complete := indexErrors == 0 && metaErrors == 0 && len(newEntries) > 0
+
+	if len(newEntries) == 0 && len(newFans) == 0 {
+		c.discoveryComplete = false
+		c.scheduleIncompleteRetryLocked(now)
+		if len(c.entries) == 0 && len(c.fanMetas) == 0 {
+			return fmt.Errorf("AppleSMC discovery yielded 0 usable sensor keys (indexErrors=%d metaErrors=%d)", indexErrors, metaErrors)
+		}
+		return nil
+	}
+
+	sort.Slice(newEntries, func(i, j int) bool {
+		return newEntries[i].meta.Key < newEntries[j].meta.Key
+	})
+
+	// Never let an incomplete partial scan shrink a better last-good inventory.
+	if complete || len(newEntries) >= len(c.entries) {
+		c.entries = newEntries
+	}
+	if complete {
+		c.fanMetas = newFans
+	} else {
+		if c.fanMetas == nil {
+			c.fanMetas = make(map[string]KeyMeta, len(newFans))
+		}
+		for k, v := range newFans {
+			c.fanMetas[k] = v
+		}
+	}
+	if _, hasFNum := c.fanMetas["FNum"]; hasFNum {
+		c.hadFans = true
+	}
+	c.truncated = truncated
+
+	if complete {
+		c.discoveryComplete = true
+		c.incompleteBackoff = 0
+		c.nextRediscoverAt = now.Add(smcPeriodicRefreshInterval)
+	} else {
+		c.discoveryComplete = false
+		c.scheduleIncompleteRetryLocked(now)
+	}
+	return nil
+}
+
+func (c *Collector) scheduleIncompleteRetryLocked(now time.Time) {
+	if c.incompleteBackoff == 0 {
+		c.incompleteBackoff = smcIncompleteInitialBackoff
+	} else {
+		c.incompleteBackoff *= 2
+		if c.incompleteBackoff > smcIncompleteMaxBackoff {
+			c.incompleteBackoff = smcIncompleteMaxBackoff
+		}
+	}
+	c.nextRediscoverAt = now.Add(c.incompleteBackoff)
+}
+
+func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, fam platform.Family, now time.Time) error {
+	if !c.shouldRunDiscoveryLocked(now) {
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -105,9 +193,20 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 
 	var keyCount C.uint32_t
 	if kr := C.mse_smc_read_key_count(conn, &keyCount); kr != C.KERN_SUCCESS {
+		c.discoveryComplete = false
+		c.scheduleIncompleteRetryLocked(now)
+		if len(c.entries) > 0 || len(c.fanMetas) > 0 {
+			// Retain last-good inventory when a periodic refresh hits a transient #KEY failure.
+			return nil
+		}
 		return fmt.Errorf("failed to read SMC #KEY count (kr=0x%x)", uint32(kr))
 	}
 	if keyCount == 0 {
+		c.discoveryComplete = false
+		c.scheduleIncompleteRetryLocked(now)
+		if len(c.entries) > 0 || len(c.fanMetas) > 0 {
+			return nil
+		}
 		return fmt.Errorf("AppleSMC reported 0 keys; retrying on next scrape")
 	}
 
@@ -121,6 +220,8 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 	seen := make(map[string]struct{}, 256)
 	entries := make([]discoveredEntry, 0, 128)
 	fanMetas := make(map[string]KeyMeta, 32)
+	indexErrors := 0
+	metaErrors := 0
 
 	for i := range total {
 		if i&0x3F == 0 && ctx.Err() != nil {
@@ -128,7 +229,11 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 			return ctx.Err()
 		}
 		var keyBuf [5]C.char
-		if kr := C.mse_smc_read_key_at_index(conn, C.uint32_t(i), &keyBuf[0]); kr != C.KERN_SUCCESS {
+		kr := C.mse_smc_read_key_at_index(conn, C.uint32_t(i), &keyBuf[0])
+		if kr != C.KERN_SUCCESS {
+			if kr != C.kIOReturnNotFound {
+				indexErrors++
+			}
 			continue
 		}
 		// Copy exact 4 bytes rather than stopping at embedded NULs.
@@ -145,12 +250,21 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 		switch k[0] {
 		case 'F':
 			if k == "FNum" || k == "Ftst" || (k[1] >= '0' && k[1] <= '9') {
-				if meta, ok := readMeta(conn, k); ok {
+				meta, ok, tErr := readMeta(conn, k)
+				if tErr {
+					metaErrors++
+					continue
+				}
+				if ok {
 					fanMetas[k] = meta
 				}
 			}
 		case 'T', 'P', 'V', 'I':
-			meta, ok := readMeta(conn, k)
+			meta, ok, tErr := readMeta(conn, k)
+			if tErr {
+				metaErrors++
+				continue
+			}
 			if !ok || !IsNumericType(meta.DataType) {
 				continue
 			}
@@ -160,23 +274,7 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 		}
 	}
 
-	if len(entries) == 0 && len(fanMetas) == 0 {
-		// Never latch an empty inventory permanently; keep any prior good inventory intact.
-		if len(c.entries) == 0 && len(c.fanMetas) == 0 {
-			return fmt.Errorf("AppleSMC discovery yielded 0 usable sensor keys")
-		}
-		return nil
-	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].meta.Key < entries[j].meta.Key
-	})
-
-	c.entries = entries
-	c.fanMetas = fanMetas
-	c.truncated = truncated
-	c.discovered = true
-	return nil
+	return c.applyDiscoveryResultLocked(entries, fanMetas, truncated, indexErrors, metaErrors, now)
 }
 
 // Collect opens AppleSMC once, reads all discovered sensors and fans, and closes cleanly.
@@ -194,8 +292,9 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	}
 	defer C.mse_smc_close(conn)
 
+	now := time.Now()
 	fam := platform.Family(snap.Hardware.Family)
-	if err := c.ensureDiscovered(ctx, conn, fam); err != nil {
+	if err := c.ensureDiscovered(ctx, conn, fam, now); err != nil {
 		return 0, err
 	}
 	if c.truncated {
@@ -208,9 +307,9 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	c.collectFans(conn, snap, &dropped)
 
 	// 2. Collect discovered temperature/power/voltage/current keys.
-	rawReadings := make([]model.Reading, 0, len(c.entries))
-	readSuccesses := 0
-
+	// Physically plausible 40.0 C readings are preserved (never heuristically dropped on
+	// mixed-temperature dies); impossible out-of-range/sentinel values are strictly rejected.
+	validDecoded := 0
 	for _, e := range c.entries {
 		if ctx.Err() != nil {
 			return dropped, ctx.Err()
@@ -219,7 +318,6 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		if !ok {
 			continue
 		}
-		readSuccesses++
 
 		val, err := DecodeFloat64(e.meta.DataType, raw)
 		if err != nil {
@@ -235,7 +333,8 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 			dropped++
 			continue
 		}
-		rawReadings = append(rawReadings, model.Reading{
+		validDecoded++
+		snap.Readings = append(snap.Readings, model.Reading{
 			Category: e.spec.Category,
 			Source:   "smc",
 			Group:    e.spec.Group,
@@ -247,68 +346,26 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		})
 	}
 
-	// If every discovered sensor read failed (e.g. post-wake SMC reset), schedule re-discovery
-	// after two consecutive failures while retaining the last known inventory until re-populated.
-	if len(c.entries) > 0 && readSuccesses == 0 {
-		c.consecutiveReadFails++
-		if c.consecutiveReadFails >= 2 {
-			c.discovered = false
-			c.consecutiveReadFails = 0
+	// Detect degraded scrapes (e.g. post-wake SMC reset where >50% of sensors fail or
+	// previously-known FNum disappears) and schedule re-discovery after two consecutive misses
+	// while retaining last-good inventory until a healthier scan succeeds.
+	degraded := (len(c.entries) > 0 && validDecoded*2 < len(c.entries)) || (c.hadFans && !snap.HasFanCount)
+	if degraded {
+		c.consecutiveDegradedFails++
+		if c.consecutiveDegradedFails >= 2 {
+			c.discoveryComplete = false
+			c.nextRediscoverAt = time.Time{}
+			c.incompleteBackoff = 0
+			c.consecutiveDegradedFails = 0
 		}
-		return dropped, fmt.Errorf("all %d AppleSMC sensor reads failed", len(c.entries))
+		if len(c.entries) > 0 && validDecoded == 0 {
+			return dropped, fmt.Errorf("all %d AppleSMC sensor reads failed or decoded invalid", len(c.entries))
+		}
+	} else {
+		c.consecutiveDegradedFails = 0
 	}
-	c.consecutiveReadFails = 0
-
-	filtered, gatedDrops := FilterAppleSiliconGatedCPU(rawReadings, fam.IsAppleSilicon())
-	dropped += gatedDrops
-	snap.Readings = append(snap.Readings, filtered...)
 
 	return dropped, nil
-}
-
-// FilterAppleSiliconGatedCPU drops exact 40.0 C power-gated sentinel values ONLY on
-// Apple Silicon CPU Tp*/Te* keys AND only when at least two non-40.0 C CPU core keys
-// are clearly warmer (>= 45.0 C), preserving non-CPU sensors (battery/GPU/ambient),
-// genuinely cool ~40 C cores, and ambiguous all-40 C states.
-func FilterAppleSiliconGatedCPU(readings []model.Reading, isAppleSilicon bool) ([]model.Reading, uint64) {
-	if !isAppleSilicon || len(readings) == 0 {
-		return readings, 0
-	}
-
-	activeCount := 0
-	minActiveTemp := 1e9
-	for _, r := range readings {
-		if isAppleSiliconCPUCoreKey(r) && r.Value != model.GatedTempCelsius {
-			activeCount++
-			if r.Value < minActiveTemp {
-				minActiveTemp = r.Value
-			}
-		}
-	}
-
-	// Only drop exact 40.0 C CPU core keys when active cores prove the die is hot.
-	shouldFilter := activeCount >= gatedCPUMinActiveCnt && minActiveTemp >= gatedCPUMinActiveTemp
-	if !shouldFilter {
-		return readings, 0
-	}
-
-	out := make([]model.Reading, 0, len(readings))
-	var dropped uint64
-	for _, r := range readings {
-		if isAppleSiliconCPUCoreKey(r) && r.Value == model.GatedTempCelsius {
-			dropped++
-			continue
-		}
-		out = append(out, r)
-	}
-	return out, dropped
-}
-
-func isAppleSiliconCPUCoreKey(r model.Reading) bool {
-	if r.Category != model.CategoryTemperature || r.Group != "cpu" || len(r.Key) != 4 || r.Key[0] != 'T' {
-		return false
-	}
-	return r.Key[1] == 'p' || r.Key[1] == 'e'
 }
 
 func (c *Collector) collectFans(conn C.io_connect_t, snap *model.Snapshot, dropped *uint64) {

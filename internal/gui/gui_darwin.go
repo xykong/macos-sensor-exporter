@@ -15,8 +15,12 @@ typedef struct {
 	uint32_t uid;
 	int      has_user;
 	int      has_cg_session;
+	int      has_on_console;
 	int      on_console;
+	int      has_login_done;
 	int      login_done;
+	int      has_session_uid;
+	uint32_t session_uid;
 } mse_gui_session_t;
 
 static int mse_gui_copy_cfstr(CFStringRef str, char *dst, size_t dst_size) {
@@ -60,17 +64,27 @@ static void mse_gui_read_session(mse_gui_session_t *out) {
 	}
 
 	// CGSessionCopyCurrentDictionary returns NULL outside a GUI session (e.g. LaunchDaemon).
-	// Track availability separately so unavailable Quartz flags are never emitted as false.
+	// Track each Quartz field's validity independently so absent keys never collapse into false.
 	CFDictionaryRef sess = CGSessionCopyCurrentDictionary();
 	if (sess != NULL) {
 		out->has_cg_session = 1;
 		CFTypeRef b1 = CFDictionaryGetValue(sess, kCGSessionOnConsoleKey);
-		CFTypeRef b2 = CFDictionaryGetValue(sess, kCGSessionLoginDoneKey);
 		if (b1 != NULL && CFGetTypeID(b1) == CFBooleanGetTypeID()) {
+			out->has_on_console = 1;
 			out->on_console = CFBooleanGetValue((CFBooleanRef)b1) ? 1 : 0;
 		}
+		CFTypeRef b2 = CFDictionaryGetValue(sess, kCGSessionLoginDoneKey);
 		if (b2 != NULL && CFGetTypeID(b2) == CFBooleanGetTypeID()) {
+			out->has_login_done = 1;
 			out->login_done = CFBooleanGetValue((CFBooleanRef)b2) ? 1 : 0;
+		}
+		CFTypeRef suid = CFDictionaryGetValue(sess, kCGSessionUserIDKey);
+		if (suid != NULL && CFGetTypeID(suid) == CFNumberGetTypeID()) {
+			int64_t sv = 0;
+			if (CFNumberGetValue((CFNumberRef)suid, kCFNumberSInt64Type, &sv) && sv >= 0) {
+				out->has_session_uid = 1;
+				out->session_uid = (uint32_t)sv;
+			}
 		}
 		CFRelease(sess);
 	}
@@ -84,6 +98,19 @@ import (
 
 	"github.com/xykong/macos-sensor-exporter/internal/model"
 )
+
+type rawSession struct {
+	user          string
+	uid           uint32
+	hasUser       bool
+	hasCGSession  bool
+	hasOnConsole  bool
+	onConsole     bool
+	hasLoginDone  bool
+	loginDone     bool
+	hasSessionUID bool
+	sessionUID    uint32
+}
 
 // Collector is an opt-in collector that reports whether an interactive macOS
 // desktop console user session is currently logged in (useful for GUI CI nodes).
@@ -103,19 +130,50 @@ func (c *Collector) Collect(_ context.Context, snap *model.Snapshot) (uint64, er
 	var raw C.mse_gui_session_t
 	C.mse_gui_read_session(&raw)
 
-	user := strings.ToValidUTF8(strings.TrimSpace(C.GoString(&raw.user[0])), "?")
-	active := raw.has_user != 0 && user != "" && user != "loginwindow" && user != "_mbsetupuser"
-
-	snap.GUISession = model.GUISessionInfo{
-		Available:      true,
-		Active:         active,
-		ConsoleUser:    user,
-		ConsoleUID:     uint32(raw.uid),
-		HasConsoleUser: raw.has_user != 0,
-		ExportUser:     c.exportUser,
-		HasCGSession:   raw.has_cg_session != 0,
-		OnConsole:      raw.on_console != 0,
-		LoginDone:      raw.login_done != 0,
-	}
+	snap.GUISession = buildSessionInfo(rawSession{
+		user:          strings.ToValidUTF8(strings.TrimSpace(C.GoString(&raw.user[0])), "?"),
+		uid:           uint32(raw.uid),
+		hasUser:       raw.has_user != 0,
+		hasCGSession:  raw.has_cg_session != 0,
+		hasOnConsole:  raw.has_on_console != 0,
+		onConsole:     raw.on_console != 0,
+		hasLoginDone:  raw.has_login_done != 0,
+		loginDone:     raw.login_done != 0,
+		hasSessionUID: raw.has_session_uid != 0,
+		sessionUID:    uint32(raw.session_uid),
+	}, c.exportUser)
 	return 0, nil
+}
+
+// buildSessionInfo translates raw OS session fields into GUISessionInfo, enforcing
+// strict identity redaction (in JSON, table, and Prometheus) unless exportUser is true.
+func buildSessionInfo(r rawSession, exportUser bool) model.GUISessionInfo {
+	active := r.hasUser && r.user != "" && r.user != "loginwindow" && r.user != "_mbsetupuser"
+	matchesConsole := r.hasUser && r.hasSessionUID && r.uid == r.sessionUID
+
+	info := model.GUISessionInfo{
+		Available:             true,
+		Active:                active,
+		HasConsoleUser:        r.hasUser,
+		ExportUser:            exportUser,
+		HasCGSession:          r.hasCGSession,
+		HasOnConsole:          r.hasOnConsole,
+		OnConsole:             r.onConsole,
+		HasLoginDone:          r.hasLoginDone,
+		LoginDone:             r.loginDone,
+		HasSessionUID:         r.hasSessionUID,
+		SessionMatchesConsole: matchesConsole,
+	}
+	// Populate identity fields ONLY when explicitly opted in so JSON/table/Prometheus
+	// never leak usernames or UIDs when --gui-export-user=false.
+	if exportUser {
+		if r.hasUser {
+			info.ConsoleUser = r.user
+			info.ConsoleUID = r.uid
+		}
+		if r.hasSessionUID {
+			info.SessionUID = r.sessionUID
+		}
+	}
+	return info
 }

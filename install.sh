@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 #
-# macOS Sensor Exporter Installation Script
-# Downloads the requested (or latest) precompiled GitHub release binary and
-# verifies its SHA256 digest against the release's checksums.txt before install.
+# macOS Sensor Exporter v2 Installation Script
+# Downloads the latest v2.x (or explicit VERSION) precompiled GitHub release binary,
+# verifies its SHA256 digest against checksums.txt AND verifies the extracted binary's
+# --version output BEFORE replacing the installed binary.
 #
 # Usage:
-#   ./install.sh                  # installs latest GitHub release
+#   ./install.sh                  # installs latest v2.x GitHub release
 #   VERSION=2.0.0 ./install.sh    # installs specific release version
 #
 
@@ -14,6 +15,7 @@ set -euo pipefail
 REPO="xykong/macos-sensor-exporter"
 INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
 BINARY_NAME="macos-sensor-exporter"
+MAJOR="${MAJOR:-2}"
 VERSION="${VERSION:-latest}"
 
 if ! command -v curl >/dev/null 2>&1; then
@@ -36,10 +38,12 @@ case "$ARCH" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-    TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    # Resolve the newest non-draft release matching the intended major version (v2.*).
+    TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=20" \
+        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        | grep -E "^v${MAJOR}\." | head -n 1 || true)"
     if [ -z "$TAG" ]; then
-        echo "Error: failed to resolve latest release tag from GitHub API." >&2
+        echo "Error: no published v${MAJOR}.x release found for ${REPO}. Pass VERSION=<x.y.z> explicitly if needed." >&2
         exit 1
     fi
     VERSION="${TAG#v}"
@@ -75,15 +79,24 @@ if [ -z "$EXPECTED_LINE" ]; then
 fi
 printf '%s\n' "$EXPECTED_LINE" | shasum -a 256 -c -
 
-echo "Extracting..."
+echo "Extracting and verifying binary version..."
 tar -xzf "$ARCHIVE_NAME"
+if [ ! -x "./${BINARY_NAME}" ]; then
+    echo "Error: extracted archive does not contain executable ${BINARY_NAME}" >&2
+    exit 1
+fi
+BIN_VER="$("./${BINARY_NAME}" --version)"
+if ! printf '%s\n' "$BIN_VER" | grep -Fq "$VERSION"; then
+    echo "Error: extracted binary version (${BIN_VER}) does not match expected ${VERSION}" >&2
+    exit 1
+fi
 
 echo "Installing to ${INSTALL_DIR}..."
 if [ -w "$INSTALL_DIR" ]; then
-    install -m 0755 "$BINARY_NAME" "${INSTALL_DIR}/${BINARY_NAME}"
+    install -m 0755 "./${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
 else
     echo "Need sudo permission to install to ${INSTALL_DIR}"
-    sudo install -m 0755 "$BINARY_NAME" "${INSTALL_DIR}/${BINARY_NAME}"
+    sudo install -m 0755 "./${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
 fi
 
 echo ""

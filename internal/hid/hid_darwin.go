@@ -37,10 +37,15 @@ type rawReading struct {
 	value     float64
 }
 
+type hidNormKey struct {
+	cat  model.Category
+	norm string
+}
+
 // Collector reads Apple Silicon IOHID sensors via a single short-lived
-// IOHIDEventSystemClientRef per scrape. On Intel hosts with zero HID sensors it
-// short-circuits immediately; on Apple Silicon hosts or transient WindowServer
-// errors it never permanently latches failure and retries with backoff.
+// IOHIDEventSystemClientRef per scrape. Uses stable IORegistry service IDs
+// consistently so alternating sibling visibility never reassigns a label to
+// a different physical PMU/sensor.
 type Collector struct {
 	force bool
 
@@ -48,11 +53,17 @@ type Collector struct {
 	intelShortCut    bool
 	nextEmptyProbeAt time.Time
 	emptyBackoff     time.Duration
+	pairOwners       map[hidNormKey]uint64
+	collidingKeys    map[hidNormKey]struct{}
 }
 
 // NewCollector creates a clean-room IOHID sensor collector.
 func NewCollector(force bool) *Collector {
-	return &Collector{force: force}
+	return &Collector{
+		force:         force,
+		pairOwners:    make(map[hidNormKey]uint64),
+		collidingKeys: make(map[hidNormKey]struct{}),
+	}
 }
 
 func (c *Collector) Name() string         { return "hid" }
@@ -91,7 +102,7 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	if int(raw.service_count) == 0 {
 		if !c.force {
 			if fam == platform.FamilyIntel {
-				// Intel Macs expose no Apple Silicon IOHID sensor services; permanently short-circuit.
+				// Intel Macs expose no Apple Silicon IOHID sensor services; short-circuit.
 				c.intelShortCut = true
 			} else {
 				// On Apple Silicon (or unknown family), retry with bounded backoff rather than latching forever.
@@ -135,7 +146,7 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		})
 	}
 
-	readings, dropped := processHIDRecords(records)
+	readings, dropped := c.processHIDRecordsLocked(records)
 	snap.Readings = append(snap.Readings, readings...)
 	return dropped, nil
 }
@@ -153,15 +164,11 @@ func mapHIDCategory(c C.mse_hid_category_t) (model.Category, model.Unit, bool) {
 	}
 }
 
-type hidNormKey struct {
-	cat  model.Category
-	norm string
-}
-
-// processHIDRecords validates and normalizes structured HID records, using each service's
-// stable IORegistry ID to disambiguate colliding normalized names or duplicate Product strings
-// so distinct physical PMU/sensor services are never collapsed.
-func processHIDRecords(records []rawReading) ([]model.Reading, uint64) {
+// processHIDRecordsLocked validates and normalizes structured HID records.
+// Key ALWAYS carries the stable IORegistry service ID when available (independent of
+// whether siblings are currently nonzero), and colliding normalized sensor names are
+// remembered persistently so two physical PMUs never swap bare labels across scrapes.
+func (c *Collector) processHIDRecordsLocked(records []rawReading) ([]model.Reading, uint64) {
 	type accepted struct {
 		rec  rawReading
 		norm string
@@ -169,7 +176,6 @@ func processHIDRecords(records []rawReading) ([]model.Reading, uint64) {
 	}
 
 	var validList []accepted
-	counts := make(map[hidNormKey]int, len(records))
 	var dropped uint64
 
 	for i, r := range records {
@@ -177,6 +183,22 @@ func processHIDRecords(records []rawReading) ([]model.Reading, uint64) {
 		if name == "" {
 			name = "noname"
 		}
+		norm := normalizeHIDName(name)
+		if norm == "" {
+			norm = "sensor"
+		}
+
+		// Record service-ID ownership even for zero readings so alternating siblings
+		// are immediately recognized as colliding before they ever share a bare sensor name.
+		if r.serviceID != 0 {
+			k := hidNormKey{cat: r.category, norm: norm}
+			if owner, exists := c.pairOwners[k]; exists && owner != r.serviceID {
+				c.collidingKeys[k] = struct{}{}
+			} else if !exists {
+				c.pairOwners[k] = r.serviceID
+			}
+		}
+
 		val := r.value
 		if r.category == model.CategoryCurrent && val < 0 {
 			val = -val
@@ -190,14 +212,9 @@ func processHIDRecords(records []rawReading) ([]model.Reading, uint64) {
 			continue
 		}
 
-		norm := normalizeHIDName(name)
-		if norm == "" {
-			norm = "sensor"
-		}
 		r.name = name
 		r.value = val
 		validList = append(validList, accepted{rec: r, norm: norm, idx: i})
-		counts[hidNormKey{cat: r.category, norm: norm}]++
 	}
 
 	// Sort deterministically by (category, norm, serviceID, original index) for stable series ordering.
@@ -216,38 +233,33 @@ func processHIDRecords(records []rawReading) ([]model.Reading, uint64) {
 	})
 
 	out := make([]model.Reading, 0, len(validList))
-	usedSensor := make(map[hidNormKey]int, len(validList))
+	usedKey := make(map[string]int, len(validList))
 
 	for _, item := range validList {
 		k := hidNormKey{cat: item.rec.category, norm: item.norm}
+		_, collides := c.collidingKeys[k]
+
 		sensor := item.norm
 		key := item.rec.name
 		legacyID := item.rec.name
 
-		if counts[k] > 1 {
-			// Multiple distinct HID services share this normalized name; disambiguate with stable service ID.
-			if item.rec.serviceID != 0 {
-				suffix := fmt.Sprintf("%x", item.rec.serviceID)
+		if item.rec.serviceID != 0 {
+			suffix := fmt.Sprintf("%x", item.rec.serviceID)
+			// Key ALWAYS includes stable registry ID so v2 series identity never depends on sibling visibility.
+			key = fmt.Sprintf("%s@%s", item.rec.name, suffix)
+			if collides {
 				sensor = fmt.Sprintf("%s_%s", item.norm, suffix)
-				key = fmt.Sprintf("%s@%s", item.rec.name, suffix)
 				legacyID = fmt.Sprintf("%s %s", item.rec.name, suffix)
-			} else {
-				seq := usedSensor[k] + 1
-				usedSensor[k] = seq
-				sensor = fmt.Sprintf("%s_%d", item.norm, seq)
-				key = fmt.Sprintf("%s#%d", item.rec.name, seq)
-				legacyID = fmt.Sprintf("%s %d", item.rec.name, seq)
 			}
 		}
 
-		// Guard against two services somehow sharing both name AND identical serviceID.
-		finalKey := hidNormKey{cat: item.rec.category, norm: sensor}
-		if n := usedSensor[finalKey]; n > 0 {
+		sig := string(item.rec.category) + "|" + sensor + "|" + key
+		if n := usedKey[sig]; n > 0 {
 			sensor = fmt.Sprintf("%s_%d", sensor, n+1)
 			key = fmt.Sprintf("%s#%d", key, n+1)
 			legacyID = fmt.Sprintf("%s %d", legacyID, n+1)
 		}
-		usedSensor[finalKey]++
+		usedKey[sig]++
 
 		out = append(out, model.Reading{
 			Category: item.rec.category,

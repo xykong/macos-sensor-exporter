@@ -94,7 +94,7 @@ int mse_battery_collect(mse_battery_t *out) {
 
     CFMutableDictionaryRef match = IOServiceMatching("AppleSmartBattery");
     if (match == NULL) {
-        return 0;
+        return -1;
     }
 
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, match);
@@ -107,7 +107,7 @@ int mse_battery_collect(mse_battery_t *out) {
     kern_return_t kr = IORegistryEntryCreateCFProperties(svc, &props, kCFAllocatorDefault, 0);
     if (kr != KERN_SUCCESS || props == NULL) {
         IOObjectRelease(svc);
-        return 0;
+        return -1;
     }
 
     int installed_bool = 1;
@@ -122,10 +122,7 @@ int mse_battery_collect(mse_battery_t *out) {
     out->present = 1;
     out->has_external_connected = mse_bdict_bool(props, CFSTR("ExternalConnected"), &out->external_connected);
     out->has_is_charging = mse_bdict_bool(props, CFSTR("IsCharging"), &out->is_charging);
-    int fc = 0;
-    if (mse_bdict_bool(props, CFSTR("FullyCharged"), &fc)) {
-        out->fully_charged = fc;
-    }
+    out->has_fully_charged = mse_bdict_bool(props, CFSTR("FullyCharged"), &out->fully_charged);
 
     int64_t iv = 0;
     if (mse_bdict_i64(props, CFSTR("CycleCount"), &iv) && iv >= 0) {
@@ -195,14 +192,17 @@ int mse_battery_collect(mse_battery_t *out) {
         int64_t watts = 0, volts_mv = 0, cur_ma = 0;
         if (mse_bdict_i64(adap, CFSTR("Watts"), &watts) && watts > 0) {
             out->adapter_watts = (double)watts;
-            out->has_adapter = 1;
+            out->has_adapter_watts = 1;
         }
         if (mse_bdict_i64(adap, CFSTR("AdapterVoltage"), &volts_mv) && volts_mv > 0) {
             out->adapter_volts = (double)volts_mv / 1000.0;
+            out->has_adapter_volts = 1;
         }
         if (mse_bdict_i64(adap, CFSTR("Current"), &cur_ma) && cur_ma > 0) {
             out->adapter_amps = (double)cur_ma / 1000.0;
+            out->has_adapter_amps = 1;
         }
+        out->has_adapter = out->has_adapter_watts || out->has_adapter_volts || out->has_adapter_amps;
     }
 
     CFRelease(props);

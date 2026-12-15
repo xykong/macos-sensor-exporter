@@ -35,7 +35,19 @@ var wellKnownCommonKeys = map[string]KeySpec{
 	"VD0R": {Key: "VD0R", Category: model.CategoryVoltage, Group: "system", Sensor: "dc_in", Unit: model.UnitVolts, LegacyID: "DC In"},
 	"VP0R": {Key: "VP0R", Category: model.CategoryVoltage, Group: "system", Sensor: "12v_rail", Unit: model.UnitVolts, LegacyID: "12V Rail"},
 	"ID0R": {Key: "ID0R", Category: model.CategoryCurrent, Group: "system", Sensor: "dc_in", Unit: model.UnitAmperes, LegacyID: "DC In"},
-	"IB0R": {Key: "IB0R", Category: model.CategoryCurrent, Group: "battery", Sensor: "battery", Unit: model.UnitAmperes, LegacyID: "Battery"},
+	"IB0R": {Key: "IB0R", Category: model.CategoryCurrent, Group: "battery", Sensor: "battery_rail", Unit: model.UnitAmperes, LegacyID: "Battery Rail"},
+}
+
+// wellKnownAppleSiliconTempKeys preserves verified v1.1.1 legacy descriptions for well-known
+// Apple Silicon chassis/battery/airflow thermal sensors while keeping neutral keys elsewhere.
+var wellKnownAppleSiliconTempKeys = map[string]KeySpec{
+	"TaLP": {Key: "TaLP", Category: model.CategoryTemperature, Group: "ambient", Sensor: "ambient_talp", Unit: model.UnitCelsius, LegacyID: "Airflow Left"},
+	"TaRF": {Key: "TaRF", Category: model.CategoryTemperature, Group: "ambient", Sensor: "ambient_tarf", Unit: model.UnitCelsius, LegacyID: "Airflow Right"},
+	"TB0T": {Key: "TB0T", Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_tb0t", Unit: model.UnitCelsius, LegacyID: "Battery 1"},
+	"TB1T": {Key: "TB1T", Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_tb1t", Unit: model.UnitCelsius, LegacyID: "Battery 2"},
+	"TB2T": {Key: "TB2T", Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_tb2t", Unit: model.UnitCelsius, LegacyID: "Battery 3"},
+	"TH0x": {Key: "TH0x", Category: model.CategoryTemperature, Group: "nand", Sensor: "nand_th0x", Unit: model.UnitCelsius, LegacyID: "NAND"},
+	"TW0P": {Key: "TW0P", Category: model.CategoryTemperature, Group: "wireless", Sensor: "wireless_tw0p", Unit: model.UnitCelsius, LegacyID: "Airport"},
 }
 
 // wellKnownIntelKeys map classic Intel Mac SMC sensors strictly gated to Intel hosts.
@@ -116,6 +128,10 @@ func classifyAppleSiliconKey(meta KeyMeta, discoverAll bool) (KeySpec, bool) {
 	safeK := SafeKeyLabel(k)
 	lowerK := strings.ToLower(safeK)
 	dt := meta.DataType
+
+	if spec, ok := wellKnownAppleSiliconTempKeys[k]; ok && isSensorTempType(dt, true) {
+		return spec, true
+	}
 
 	// Temperatures on Apple Silicon: strictly flt or sp78.
 	// Use neutral key-preserving identifiers for Tp*/Te*/Tc* rather than assuming

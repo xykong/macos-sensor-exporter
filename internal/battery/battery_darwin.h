@@ -25,6 +25,7 @@ typedef struct {
 
     int      has_external_connected;
     int      has_is_charging;
+    int      has_fully_charged;
     int      has_cycle_count;
     int      has_design_cycle_count;
     int      has_raw_max_cap;
@@ -33,6 +34,9 @@ typedef struct {
     int      has_temp;
     int      has_power;
     int      has_adapter;
+    int      has_adapter_watts;
+    int      has_adapter_volts;
+    int      has_adapter_amps;
 } mse_battery_t;
 
 int mse_battery_collect(mse_battery_t *out);

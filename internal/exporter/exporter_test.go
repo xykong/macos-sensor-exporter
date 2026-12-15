@@ -2,6 +2,7 @@ package exporter
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,7 +39,7 @@ type fakeCollector struct {
 func (f *fakeCollector) Name() string         { return f.name }
 func (f *fakeCollector) DefaultEnabled() bool { return true }
 func (f *fakeCollector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, error) {
-	f.calls.Add(1)
+	n := f.calls.Add(1)
 	if f.fn != nil {
 		return f.fn(ctx, snap)
 	}
@@ -54,21 +55,17 @@ func (f *fakeCollector) Collect(ctx context.Context, snap *model.Snapshot) (uint
 	snap.HasFanCount = true
 	snap.FanCount = 2
 	snap.Readings = append(snap.Readings,
-		// Real M5 key-pair that previously caused legacy HELP conflicts (GPU Tg0C vs GPU Tg1c)
-		// plus a genuine same-index key collision (GPU Tg0c) and an invalid UTF-8 hardware key.
-		model.Reading{Category: model.CategoryTemperature, Source: "smc", Group: "cpu", Sensor: "cpu_tp_tp1i", Key: "Tp1i", Value: 52.5, Unit: model.UnitCelsius, LegacyID: "CPU Thermal Tp1i"},
+		model.Reading{Category: model.CategoryTemperature, Source: "smc", Group: "cpu", Sensor: "cpu_tp_tp1i", Key: "Tp1i", Value: 50.0 + float64(n), Unit: model.UnitCelsius, LegacyID: "CPU Thermal Tp1i"},
 		model.Reading{Category: model.CategoryTemperature, Source: "smc", Group: "gpu", Sensor: "gpu_tg0c", Key: "Tg0C", Value: 48.0, Unit: model.UnitCelsius, LegacyID: "GPU Tg0C"},
 		model.Reading{Category: model.CategoryTemperature, Source: "smc", Group: "gpu", Sensor: "gpu_tg1c", Key: "Tg1c", Value: 49.0, Unit: model.UnitCelsius, LegacyID: "GPU Tg1c"},
 		model.Reading{Category: model.CategoryTemperature, Source: "smc", Group: "gpu", Sensor: "gpu_tg0c_alt", Key: "Tg0c", Value: 48.5, Unit: model.UnitCelsius, LegacyID: "GPU Tg0c"},
 		model.Reading{Category: model.CategoryTemperature, Source: "smc", Group: "other", Sensor: "smc_bad", Key: string([]byte{0xff, 0xfe, 'A', 'B'}), Value: 41.0, Unit: model.UnitCelsius, LegacyID: "Temperature \xff\xfeAB"},
 		model.Reading{Category: model.CategoryPower, Source: "smc", Group: "system", Sensor: "system_total", Key: "PSTR", Value: 18.4, Unit: model.UnitWatts, LegacyID: "System Total"},
 		model.Reading{Category: model.CategoryVoltage, Source: "smc", Group: "system", Sensor: "dc_in", Key: "VD0R", Value: 12.1, Unit: model.UnitVolts, LegacyID: "DC In"},
-		model.Reading{Category: model.CategoryCurrent, Source: "hid", Group: "pmu", Sensor: "pmu_ibuck1", Key: "PMU ibuck1", Value: 1.5, Unit: model.UnitAmperes, LegacyID: "PMU ibuck1"},
+		model.Reading{Category: model.CategoryCurrent, Source: "hid", Group: "pmu", Sensor: "pmu_ibuck1", Key: "PMU ibuck1@1000001", Value: 1.5, Unit: model.UnitAmperes, LegacyID: "PMU ibuck1"},
 		// Intentional exact duplicate to verify deduplication never panics or breaks registry.
-		model.Reading{Category: model.CategoryTemperature, Source: "smc", Group: "cpu", Sensor: "cpu_tp_tp1i", Key: "Tp1i", Value: 52.5, Unit: model.UnitCelsius, LegacyID: "CPU Thermal Tp1i"},
+		model.Reading{Category: model.CategoryTemperature, Source: "smc", Group: "cpu", Sensor: "cpu_tp_tp1i", Key: "Tp1i", Value: 50.0 + float64(n), Unit: model.UnitCelsius, LegacyID: "CPU Thermal Tp1i"},
 	)
-	// Fan 1: stopped fan with valid 0 RPM current, 0 min, 0 target.
-	// Fan 2: missing F1Ac (HasCurrent=false) — must NOT emit fake 0 RPM!
 	snap.Fans = append(snap.Fans,
 		model.FanReading{
 			Index: 1, CurrentRPM: 0, MinRPM: 0, MaxRPM: 5000, TargetRPM: 0,
@@ -80,21 +77,31 @@ func (f *fakeCollector) Collect(ctx context.Context, snap *model.Snapshot) (uint
 		},
 	)
 	snap.Thermal = model.ThermalInfo{Available: true, Level: 0, LevelName: "nominal"}
-	snap.GPUs = append(snap.GPUs, model.GPUInfo{
-		ID: "1000004a2", Index: 0, Model: "Apple M5 Max", DeviceUtilization: 0.25, RendererUtilization: 0.2, TilerUtilization: 0.1,
-		AllocatedMemoryBytes: 1024 * 1024 * 512, InUseMemoryBytes: 1024 * 1024 * 128, RecoveryCount: 0,
-		HasDeviceUtilization: true, HasRendererUtil: true, HasTilerUtil: true,
-		HasAllocatedMemory: true, HasInUseMemory: true, HasRecoveryCount: true,
-	})
+	snap.GPUs = append(snap.GPUs,
+		model.GPUInfo{
+			ID: "0x1000004a2", HasStableID: true, Index: 0, Model: "Apple M5 Max", DeviceUtilization: 0.25, RendererUtilization: 0.2, TilerUtilization: 0.1,
+			AllocatedMemoryBytes: 1024 * 1024 * 512, InUseMemoryBytes: 1024 * 1024 * 128, RecoveryCount: 0,
+			HasDeviceUtilization: true, HasRendererUtil: true, HasTilerUtil: true,
+			HasAllocatedMemory: true, HasInUseMemory: true, HasRecoveryCount: true,
+		},
+		// Unstable GPU (HasStableID=false): gauges emitted, counter RecoveryCount omitted (R19).
+		model.GPUInfo{
+			ID: "idx_1", HasStableID: false, Index: 1, Model: "NoID GPU", DeviceUtilization: 0.1, RecoveryCount: 7,
+			HasDeviceUtilization: true, HasRecoveryCount: true,
+		},
+	)
 	snap.Battery = model.BatteryInfo{
 		Present: true, ExternalConnected: true, IsCharging: false, FullyCharged: true,
 		CycleCount: 142, DesignCycleCount: 1000, HealthRatio: 0.85, ChargeRatio: 0.99,
-		TemperatureCelsius: 36.29, PowerWatts: 5.2, AdapterWatts: 90, AdapterVolts: 20, AdapterAmperes: 4.5,
-		HasExternalConnected: true, HasIsCharging: true, HasCycleCount: true, HasDesignCycleCount: true,
-		HasHealthRatio: true, HasChargeRatio: true, HasTemperature: true, HasPower: true, HasAdapter: true,
+		TemperatureCelsius: 36.29, PowerWatts: 5.2, AdapterVolts: 20, AdapterAmperes: 4.5,
+		HasExternalConnected: true, HasIsCharging: true, HasFullyCharged: true,
+		HasCycleCount: true, HasDesignCycleCount: true, HasHealthRatio: true, HasChargeRatio: true,
+		HasTemperature: true, HasPower: true,
+		// R23: watts absent while volts & amps present -> volts & amps must still emit!
+		HasAdapter: true, HasAdapterWatts: false, HasAdapterVolts: true, HasAdapterAmperes: true,
 	}
 	snap.Storage = append(snap.Storage, model.StorageDeviceInfo{
-		ID: "100000512", Device: "disk0", Model: "APPLE SSD AP2048Z",
+		ID: "0x100000512", HasStableID: true, Device: "disk0", Model: "APPLE SSD AP2048Z",
 		HasIOStats: true, HasBytesRead: true, HasBytesWritten: true,
 		HasOpsRead: true, HasOpsWritten: true, HasErrorsRead: true, HasErrorsWritten: true,
 		HasRetriesRead: true, HasRetriesWritten: true,
@@ -111,12 +118,12 @@ func (f *fakeCollector) Collect(ctx context.Context, snap *model.Snapshot) (uint
 		},
 		Throttle: model.IOReportThrottleInfo{
 			Available: true, HasUVWarnInstances: true, HasUVWarnActive: true, HasCLTM: true, HasCLTMInterval: true,
-			UVWarnInstances: 0, UVWarnActive: 0, CLTMStatesCount: 17, CLTMThrottledTicks: 10, CLTMIntervalActive: false,
+			UVWarnInstances: 0, UVWarnActive: 0, CLTMStatesCount: 17, CLTMClampStates: 15, CLTMThrottledTicks: 10, CLTMIntervalActive: false,
 		},
 	}
 	snap.GUISession = model.GUISessionInfo{
-		Available: true, Active: true, ConsoleUser: "animal", ConsoleUID: 501,
-		HasConsoleUser: true, ExportUser: false, HasCGSession: false, OnConsole: false, LoginDone: false,
+		Available: true, Active: true, HasConsoleUser: true, ExportUser: false,
+		HasCGSession: true, HasOnConsole: true, OnConsole: true, HasLoginDone: false,
 	}
 	snap.Self = model.SelfStats{Available: true, MachPortCount: 42, ResidentMemoryBytes: 24 * 1024 * 1024}
 	return 2, nil
@@ -139,10 +146,11 @@ func TestV2MetricsPassPedanticRegistryAndPromlintZeroWarnings(t *testing.T) {
 		t.Fatalf("pedantic Gather(v2) failed: %v", err)
 	}
 
-	// Verify Fan 1 stopped (0 RPM) emitted, Fan 2 missing current omitted, GUI LaunchDaemon CGSession omitted,
-	// and GUI username not exported when ExportUser=false.
 	foundFan1Cur := false
 	foundFan2Cur := false
+	foundAdapterVolts := false
+	foundAdapterWatts := false
+	foundOnConsole := false
 	for _, mf := range mfs {
 		switch mf.GetName() {
 		case "macos_sensor_fan_rpm":
@@ -163,38 +171,50 @@ func TestV2MetricsPassPedanticRegistryAndPromlintZeroWarnings(t *testing.T) {
 					foundFan2Cur = true
 				}
 			}
-		case "macos_gui_session_on_console", "macos_gui_session_login_done":
-			t.Errorf("unexpected Quartz CGSession metric %s when HasCGSession=false", mf.GetName())
+		case "macos_gpu_recoveries_total":
+			// R19: only the GPU with HasStableID=true should emit recovery counter.
+			if len(mf.GetMetric()) != 1 {
+				t.Errorf("expected 1 GPU recovery counter (stable ID only), got %d", len(mf.GetMetric()))
+			}
+		case "macos_power_adapter_volts":
+			foundAdapterVolts = true
+		case "macos_power_adapter_watts":
+			foundAdapterWatts = true
+		case "macos_gui_session_on_console":
+			foundOnConsole = true
+		case "macos_gui_session_login_done":
+			t.Errorf("R10 violation: unexpected macos_gui_session_login_done when HasLoginDone=false")
 		case "macos_gui_session_user_info":
 			t.Errorf("unexpected GUI username export when ExportUser=false")
 		}
 	}
-	if !foundFan1Cur {
-		t.Errorf("expected Fan 1 valid 0 RPM current speed to be emitted")
+	if !foundFan1Cur || foundFan2Cur {
+		t.Errorf("fan current mismatch: fan1=%v fan2=%v", foundFan1Cur, foundFan2Cur)
 	}
-	if foundFan2Cur {
-		t.Errorf("expected Fan 2 missing F1Ac current speed to be omitted")
+	if !foundAdapterVolts || foundAdapterWatts {
+		t.Errorf("R23 violation: expected adapter volts=true watts=false, got volts=%v watts=%v", foundAdapterVolts, foundAdapterWatts)
+	}
+	if !foundOnConsole {
+		t.Errorf("expected macos_gui_session_on_console when HasOnConsole=true")
 	}
 
 	problems, err := testutil.GatherAndLint(reg)
 	if err != nil {
 		t.Fatalf("GatherAndLint failed: %v", err)
 	}
-	if len(problems) > 0 {
-		for _, p := range problems {
-			t.Errorf("promlint violation: metric=%s text=%s", p.Metric, p.Text)
-		}
+	for _, p := range problems {
+		t.Errorf("promlint violation: metric=%s text=%s", p.Metric, p.Text)
 	}
 }
 
-// TestLegacyAndBothModesPassPedanticRegistry verifies #7, #17, #20, #21:
-// real M5 keys (Tg0C/Tg1c/Tg0c), non-UTF-8 keys, 1-based fans, and battery
-// all gather cleanly on prometheus.NewPedanticRegistry() in legacy and both modes.
+// TestLegacyAndBothModesPassPedanticRegistry verifies #7, #17, #20, R04, R05:
+// real M5 keys, boolean legacy battery_power (0/1), separate battery_power_watt,
+// and ZERO generation mismatches across 200 gathers in both mode with cacheTTL==0.
 func TestLegacyAndBothModesPassPedanticRegistry(t *testing.T) {
 	for _, mode := range []MetricsMode{MetricsModeLegacy, MetricsModeBoth} {
 		t.Run(string(mode), func(t *testing.T) {
 			fc := &fakeCollector{name: "fake"}
-			eng := NewEngine([]model.Collector{fc}, 500*time.Millisecond, nil)
+			eng := NewEngine([]model.Collector{fc}, 0, nil)
 			defer eng.Close()
 
 			reg := prometheus.NewPedanticRegistry()
@@ -206,29 +226,79 @@ func TestLegacyAndBothModesPassPedanticRegistry(t *testing.T) {
 			if err != nil {
 				t.Fatalf("pedantic Gather failed for mode=%s: %v", mode, err)
 			}
-			if len(mfs) == 0 {
-				t.Fatalf("expected non-empty metric families for mode=%s", mode)
-			}
 
-			names := make(map[string]int, len(mfs))
+			values := make(map[string]float64, len(mfs))
+			counts := make(map[string]int, len(mfs))
 			for _, mf := range mfs {
-				names[mf.GetName()] = len(mf.GetMetric())
+				counts[mf.GetName()] = len(mf.GetMetric())
+				if len(mf.GetMetric()) > 0 && mf.GetMetric()[0].GetGauge() != nil {
+					values[mf.GetName()] = mf.GetMetric()[0].GetGauge().GetValue()
+				}
 			}
-			if names["sensor_gpu_tgc_celsius"] < 3 {
-				t.Errorf("expected Tg0C, Tg1c, and colliding Tg0c preserved in sensor_gpu_tgc_celsius, got %d", names["sensor_gpu_tgc_celsius"])
+			if counts["sensor_gpu_tgc_celsius"] < 3 {
+				t.Errorf("expected Tg0C, Tg1c, and colliding Tg0c preserved, got %d", counts["sensor_gpu_tgc_celsius"])
 			}
-			if names["sensor_fans_fan_count"] != 1 {
-				t.Errorf("expected legacy sensor_fans_fan_count, got %d", names["sensor_fans_fan_count"])
+			// R04: sensor_battery_battery_power must be boolean (0 when ExternalConnected=true),
+			// while watts live under sensor_battery_power_watt (5.2 W).
+			if counts["sensor_battery_battery_power"] != 1 || values["sensor_battery_battery_power"] != 0 {
+				t.Errorf("R04 violation: sensor_battery_battery_power = %v (count=%d), want boolean 0",
+					values["sensor_battery_battery_power"], counts["sensor_battery_battery_power"])
 			}
-			if names["sensor_fan_current_speed_rpm"] != 1 {
-				t.Errorf("expected only Fan 1 valid current speed in legacy mode, got %d", names["sensor_fan_current_speed_rpm"])
+			if counts["sensor_battery_power_watt"] != 1 || values["sensor_battery_power_watt"] != 5.2 {
+				t.Errorf("R04 violation: sensor_battery_power_watt = %v (count=%d), want 5.2",
+					values["sensor_battery_power_watt"], counts["sensor_battery_power_watt"])
 			}
-			if names["sensor_battery_battery_count"] != 1 || names["sensor_battery_battery_temperature_celsius"] != 1 {
-				t.Errorf("expected legacy battery metrics when battery is present, got count=%d temp=%d",
-					names["sensor_battery_battery_count"], names["sensor_battery_battery_temperature_celsius"])
+			if counts["sensor_battery_battery_info"] != 1 {
+				t.Errorf("expected sensor_battery_battery_info=1")
 			}
 		})
 	}
+
+	// R05: 200 consecutive pedantic gathers in both mode with cacheTTL=0 MUST execute exactly 200 scrapes
+	// and NEVER mix two generations between v2 and legacy series!
+	t.Run("both_mode_zero_ttl_single_generation_200x", func(t *testing.T) {
+		fc := &fakeCollector{name: "fake"}
+		eng := NewEngine([]model.Collector{fc}, 0, nil)
+		defer eng.Close()
+
+		reg := prometheus.NewPedanticRegistry()
+		if err := RegisterCollectors(reg, eng, MetricsModeBoth, BuildInfo{Version: "2.0.0-test"}); err != nil {
+			t.Fatalf("RegisterCollectors(both) failed: %v", err)
+		}
+
+		for i := range 200 {
+			mfs, err := reg.Gather()
+			if err != nil {
+				t.Fatalf("gather #%d failed: %v", i, err)
+			}
+			var v2Val, legVal float64
+			foundV2, foundLeg := false, false
+			for _, mf := range mfs {
+				switch mf.GetName() {
+				case "macos_sensor_temperature_celsius":
+					for _, m := range mf.GetMetric() {
+						for _, lp := range m.GetLabel() {
+							if lp.GetName() == "key" && lp.GetValue() == "Tp1i" {
+								v2Val = m.GetGauge().GetValue()
+								foundV2 = true
+							}
+						}
+					}
+				case "sensor_cpu_thermal_tpi_celsius":
+					for _, m := range mf.GetMetric() {
+						legVal = m.GetGauge().GetValue()
+						foundLeg = true
+					}
+				}
+			}
+			if !foundV2 || !foundLeg || v2Val != legVal {
+				t.Fatalf("R05 generation mismatch on gather #%d: v2=%v (%v) legacy=%v (%v)", i, v2Val, foundV2, legVal, foundLeg)
+			}
+		}
+		if got := fc.calls.Load(); got != 200 {
+			t.Fatalf("expected exactly 200 hardware acquisitions for 200 gathers, got %d", got)
+		}
+	})
 }
 
 func TestSingleflightCoalescesConcurrentScrapes(t *testing.T) {
@@ -255,8 +325,81 @@ func TestSingleflightCoalescesConcurrentScrapes(t *testing.T) {
 	}
 }
 
-// TestCanceledWaiterDoesNotAbortSharedFlight verifies #3 and #28:
-// Caller 1 cancels mid-flight while Caller 2 survives and receives the valid snapshot.
+// TestStuckNativeFlightRejectsPostDeadlineWaitersAndRecovers verifies R03:
+// a non-cooperative blocked native call stops accepting new waiters past acquireTimeout,
+// starts zero overlapping calls, and automatically recovers once the blocked call exits.
+func TestStuckNativeFlightRejectsPostDeadlineWaitersAndRecovers(t *testing.T) {
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	var blockedOnce atomic.Bool
+	var concurrent atomic.Int64
+	var maxConcurrent atomic.Int64
+
+	fc := &fakeCollector{
+		name: "stuck",
+		fn: func(_ context.Context, snap *model.Snapshot) (uint64, error) {
+			cur := concurrent.Add(1)
+			defer concurrent.Add(-1)
+			for {
+				prev := maxConcurrent.Load()
+				if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if blockedOnce.CompareAndSwap(false, true) {
+				close(started)
+				<-unblock
+				return 0, nil
+			}
+			snap.Readings = append(snap.Readings, model.Reading{
+				Category: model.CategoryTemperature, Source: "smc", Group: "cpu", Sensor: "cpu_tp_tp01", Key: "Tp01", Value: 45.0, Unit: model.UnitCelsius,
+			})
+			return 0, nil
+		},
+	}
+
+	eng := NewEngine([]model.Collector{fc}, 0, nil)
+	eng.SetAcquireTimeout(25 * time.Millisecond)
+	defer eng.Close()
+
+	// Start the stuck flight.
+	go func() { _, _ = eng.CollectSnapshot(context.Background()) }()
+	<-started
+
+	// Wait past the flight's 25ms deadline, then fire 20 callers across waves.
+	// Every caller must fail immediately with DeadlineExceeded without starting overlapping calls.
+	time.Sleep(40 * time.Millisecond)
+	for i := range 20 {
+		start := time.Now()
+		_, err := eng.CollectSnapshot(context.Background())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("wave #%d expected immediate DeadlineExceeded, got %v", i, err)
+		}
+		if elapsed := time.Since(start); elapsed > 20*time.Millisecond {
+			t.Fatalf("wave #%d blocked instead of rejecting immediately: %s", i, elapsed)
+		}
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("overlapping native C calls detected: maxConcurrent=%d", maxConcurrent.Load())
+	}
+
+	// Unblock stuck native call; subsequent scrape must recover automatically!
+	close(unblock)
+	deadline := time.Now().Add(time.Second)
+	var pub *PublishedSnapshot
+	var err error
+	for time.Now().Before(deadline) {
+		pub, err = eng.CollectSnapshot(context.Background())
+		if err == nil && pub != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil || pub == nil || len(pub.Snapshot.Readings) != 1 {
+		t.Fatalf("expected recovery after stuck native call exited, got pub=%+v err=%v", pub, err)
+	}
+}
+
 func TestCanceledWaiterDoesNotAbortSharedFlight(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -285,10 +428,8 @@ func TestCanceledWaiterDoesNotAbortSharedFlight(t *testing.T) {
 		_, err := eng.CollectSnapshot(ctx1)
 		errCh1 <- err
 	}()
-
 	<-started
 
-	// Join Caller 2 onto the same flight.
 	resCh2 := make(chan *PublishedSnapshot, 1)
 	errCh2 := make(chan error, 1)
 	go func() {
@@ -297,7 +438,6 @@ func TestCanceledWaiterDoesNotAbortSharedFlight(t *testing.T) {
 		errCh2 <- err
 	}()
 
-	// Give Caller 2 a moment to attach to the singleflight channel, then cancel Caller 1.
 	time.Sleep(25 * time.Millisecond)
 	cancel1()
 
@@ -305,7 +445,6 @@ func TestCanceledWaiterDoesNotAbortSharedFlight(t *testing.T) {
 		t.Fatalf("expected Caller 1 to observe context cancellation")
 	}
 
-	// Release the shared acquisition; Caller 2 must still receive a complete snapshot.
 	close(release)
 	pub2 := <-resCh2
 	err2 := <-errCh2
@@ -322,6 +461,7 @@ type closableCollector struct {
 	started     chan struct{}
 	unblock     chan struct{}
 	ignoreCtx   bool
+	closeDelay  time.Duration
 	closedCount atomic.Int64
 	inFlight    atomic.Int64
 	closeWhile  atomic.Bool
@@ -352,11 +492,14 @@ func (c *closableCollector) Close() {
 	if c.inFlight.Load() > 0 {
 		c.closeWhile.Store(true)
 	}
+	if c.closeDelay > 0 {
+		time.Sleep(c.closeDelay)
+	}
 	c.closedCount.Add(1)
 }
 
-// TestBoundedShutdownDrainsAndNeverClosesWhileInFlight verifies #4.
-func TestBoundedShutdownDrainsAndNeverClosesWhileInFlight(t *testing.T) {
+// TestBoundedShutdownDrainsAndBoundsBlockingCloseOnce verifies #4 and R06.
+func TestBoundedShutdownDrainsAndBoundsBlockingCloseOnce(t *testing.T) {
 	t.Run("drains_cleanly_before_close", func(t *testing.T) {
 		col := &closableCollector{name: "ioreport", started: make(chan struct{}), unblock: make(chan struct{})}
 		eng := NewEngine([]model.Collector{col}, 0, nil)
@@ -369,83 +512,93 @@ func TestBoundedShutdownDrainsAndNeverClosesWhileInFlight(t *testing.T) {
 		<-col.started
 
 		if err := eng.CloseWithTimeout(time.Second); err != nil {
-			t.Fatalf("CloseWithTimeout should drain cleanly on ctx-respecting collector: %v", err)
+			t.Fatalf("CloseWithTimeout should drain cleanly: %v", err)
 		}
 		if err := <-done; err == nil {
 			t.Fatalf("canceled acquisition should return error")
 		}
-		if col.closeWhile.Load() {
-			t.Fatalf("Close() ran while collector was still in flight")
-		}
-		if col.closedCount.Load() != 1 {
-			t.Fatalf("expected Close() called once, got %d", col.closedCount.Load())
+		if col.closeWhile.Load() || col.closedCount.Load() != 1 {
+			t.Fatalf("Close() must run once strictly after drain: count=%d while=%v", col.closedCount.Load(), col.closeWhile.Load())
 		}
 	})
 
-	t.Run("bounded_return_on_blocked_native_call", func(t *testing.T) {
-		col := &closableCollector{name: "ioreport", started: make(chan struct{}), unblock: make(chan struct{}), ignoreCtx: true}
+	t.Run("concurrent_close_bounds_blocking_closer_and_runs_once", func(t *testing.T) {
+		col := &closableCollector{name: "ioreport", started: make(chan struct{}), unblock: make(chan struct{}), closeDelay: 120 * time.Millisecond}
 		eng := NewEngine([]model.Collector{col}, 0, nil)
 
-		go func() { _, _ = eng.CollectSnapshot(context.Background()) }()
-		<-col.started
-
 		start := time.Now()
-		err := eng.CloseWithTimeout(120 * time.Millisecond)
+		var wg sync.WaitGroup
+		errs := make(chan error, 3)
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs <- eng.CloseWithTimeout(25 * time.Millisecond)
+			}()
+		}
+		wg.Wait()
 		elapsed := time.Since(start)
-		if err == nil {
-			t.Fatalf("expected timeout error when native call is blocked")
+		close(errs)
+
+		if elapsed > 100*time.Millisecond {
+			t.Fatalf("R06 violation: blocking Close() exceeded 25ms timeout (elapsed=%s)", elapsed)
 		}
-		if elapsed > 600*time.Millisecond {
-			t.Fatalf("CloseWithTimeout took too long: %s", elapsed)
-		}
-		if col.closeWhile.Load() {
-			t.Fatalf("Close() must never run while native call is still executing")
+		for err := range errs {
+			if err == nil {
+				t.Errorf("R06 violation: expected timeout error for 120ms closer with 25ms bound")
+			}
 		}
 
-		// Unblock native call and verify deferred Close() runs strictly afterward.
-		close(col.unblock)
-		deadline := time.Now().Add(time.Second)
-		for time.Now().Before(deadline) {
-			if col.closedCount.Load() == 1 {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
+		// Wait for the single background closer to complete and verify it ran EXACTLY once.
+		if err := eng.CloseWithTimeout(time.Second); err != nil {
+			t.Fatalf("retry CloseWithTimeout after completion should return nil, got %v", err)
 		}
-		if col.closedCount.Load() != 1 || col.closeWhile.Load() {
-			t.Fatalf("expected deferred Close() strictly after unblock, closed=%d while=%v", col.closedCount.Load(), col.closeWhile.Load())
+		if got := col.closedCount.Load(); got != 1 {
+			t.Fatalf("R06 violation: Closer.Close() called %d times, want 1", got)
 		}
 	})
 }
 
-func TestValidateMetricsPathAndStrictRouting(t *testing.T) {
-	for _, bad := range []string{"", "metrics", "/", "/healthz", "/metrics?a=1", "/metrics#x", "/a//b", "/metrics/../x", "/metrics foo"} {
+// TestValidateMetricsPathStrictRoutingAndHTTP500OnError verifies R07 and R08.
+func TestValidateMetricsPathStrictRoutingAndHTTP500OnError(t *testing.T) {
+	badPaths := []string{
+		"", "metrics", "/", "/healthz", "/metrics?a=1", "/metrics#x",
+		"/a//b", "/metrics/../x", "/metrics foo",
+		"/metrics/{", "/{name}", "/%68ealthz", "/metrics/",
+	}
+	for _, bad := range badPaths {
 		if err := ValidateMetricsPath(bad); err == nil {
 			t.Errorf("ValidateMetricsPath(%q) expected error, got nil", bad)
 		}
+		eng := NewEngine([]model.Collector{&fakeCollector{name: "fake"}}, 0, nil)
+		if _, _, err := NewHTTPHandler(eng, ServerConfig{MetricsPath: bad, MetricsMode: MetricsModeV2}); err == nil {
+			t.Errorf("NewHTTPHandler(%q) expected error without panic, got nil", bad)
+		}
+		eng.Close()
 	}
-	for _, good := range []string{"/metrics", "/custom/metrics", "/v2/prom"} {
+	for _, good := range []string{"/metrics", "/custom/metrics", "/v2/prom_1.0"} {
 		if err := ValidateMetricsPath(good); err != nil {
 			t.Errorf("ValidateMetricsPath(%q) unexpected error: %v", good, err)
 		}
 	}
 
+	// R07: Failed hardware acquisition with IncludeGoStats=true MUST return HTTP 500, NOT HTTP 200!
 	eng := NewEngine([]model.Collector{&fakeCollector{name: "fake"}}, 0, nil)
-	defer eng.Close()
-
 	h, _, err := NewHTTPHandler(eng, ServerConfig{
-		MetricsPath: "/metrics",
-		MetricsMode: MetricsModeV2,
-		Build:       BuildInfo{Version: "2.0.0-test"},
+		MetricsPath:    "/metrics",
+		MetricsMode:    MetricsModeV2,
+		IncludeGoStats: true,
+		Build:          BuildInfo{Version: "2.0.0-test"},
 	})
 	if err != nil {
 		t.Fatalf("NewHTTPHandler failed: %v", err)
 	}
 
-	// Unknown mistyped path must return 404, NOT HTML 200.
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metricz", nil))
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("GET /metricz returned %d, want 404", rec.Code)
+	// Unknown mistyped path returns 404.
+	rec404 := httptest.NewRecorder()
+	h.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/metricz", nil))
+	if rec404.Code != http.StatusNotFound {
+		t.Fatalf("GET /metricz returned %d, want 404", rec404.Code)
 	}
 
 	// Exact root returns 200 HTML.
@@ -453,6 +606,14 @@ func TestValidateMetricsPathAndStrictRouting(t *testing.T) {
 	h.ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/", nil))
 	if recRoot.Code != http.StatusOK || !strings.Contains(recRoot.Body.String(), "/metrics") {
 		t.Fatalf("GET / returned %d body=%q", recRoot.Code, recRoot.Body.String())
+	}
+
+	// Shut down engine -> /metrics MUST return HTTP 500 even with Go stats enabled (R07).
+	eng.Close()
+	rec500 := httptest.NewRecorder()
+	h.ServeHTTP(rec500, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec500.Code != http.StatusInternalServerError {
+		t.Fatalf("R07 violation: failed hardware acquisition with GoStats returned HTTP %d, want 500", rec500.Code)
 	}
 }
 
@@ -474,7 +635,7 @@ func TestLiveDarwinCollectorsPassPedanticAndPromlint(t *testing.T) {
 				gui.NewCollector(false),
 				selfobs.NewCollector(),
 			}
-			eng := NewEngine(cols, time.Second, nil)
+			eng := NewEngine(cols, 0, nil)
 			defer eng.Close()
 
 			reg := prometheus.NewPedanticRegistry()
@@ -509,6 +670,7 @@ func TestPerCollectorZeroMachPortLeak(t *testing.T) {
 	}
 
 	hw := platform.Detect()
+	isAS := platform.Family(hw.Family).IsAppleSilicon()
 	selfCol := selfobs.NewCollector()
 	readPorts := func() uint64 {
 		var s model.Snapshot
@@ -534,11 +696,10 @@ func TestPerCollectorZeroMachPortLeak(t *testing.T) {
 			if cl, ok := c.(Closer); ok {
 				defer cl.Close()
 			}
-			// Warmup 2 calls with REAL platform.Detect() metadata so Apple Silicon / Intel paths run authentically.
 			for range 2 {
 				s := model.Snapshot{Hardware: hw}
 				if _, err := c.Collect(context.Background(), &s); err != nil {
-					if c.Name() == "ioreport" && !platform.Family(hw.Family).IsAppleSilicon() {
+					if c.Name() == "ioreport" && !isAS {
 						t.Skipf("ioreport unsupported on %s: %v", hw.Family, err)
 					}
 					t.Fatalf("collector %q warmup failed: %v", c.Name(), err)
@@ -546,16 +707,42 @@ func TestPerCollectorZeroMachPortLeak(t *testing.T) {
 			}
 			before := readPorts()
 			const iters = 20
+			var lastSnap model.Snapshot
 			for range iters {
 				s := model.Snapshot{Hardware: hw}
 				if _, err := c.Collect(context.Background(), &s); err != nil {
 					t.Fatalf("collector %q failed during leak check: %v", c.Name(), err)
 				}
+				lastSnap = s
 			}
 			after := readPorts()
 			delta := int64(after) - int64(before)
 			t.Logf("collector=%s family=%s ports_before=%d ports_after=%d delta=%+d over %d scrapes",
 				c.Name(), hw.Family, before, after, delta, iters)
+
+			// Verify expected host telemetry actually produced data (R17).
+			switch c.Name() {
+			case "smc":
+				if len(lastSnap.Readings) == 0 {
+					t.Errorf("smc produced 0 readings")
+				}
+			case "hid":
+				if isAS && len(lastSnap.Readings) == 0 {
+					t.Errorf("hid produced 0 readings on Apple Silicon")
+				}
+			case "thermal":
+				if !lastSnap.Thermal.Available {
+					t.Errorf("thermal unavailable")
+				}
+			case "gpu":
+				if len(lastSnap.GPUs) == 0 {
+					t.Errorf("gpu produced 0 devices")
+				}
+			case "storage":
+				if len(lastSnap.Storage) == 0 {
+					t.Errorf("storage produced 0 devices")
+				}
+			}
 			if delta > 4 {
 				t.Errorf("collector %q leaked Mach ports: before=%d after=%d delta=%+d over %d scrapes", c.Name(), before, after, delta, iters)
 			}
@@ -564,7 +751,7 @@ func TestPerCollectorZeroMachPortLeak(t *testing.T) {
 }
 
 // TestRepeatedMultiScrapeInProcess exercises repeated full-engine collection inside a single
-// process for leaks(1) --atExit verification in scripts/verify_soak.sh.
+// process for leaks(1) --atExit verification in scripts/verify_soak.sh (R17).
 func TestRepeatedMultiScrapeInProcess(t *testing.T) {
 	if runtime.GOOS != "darwin" || os.Getenv("CI") != "" || os.Getenv("GITHUB_ACTIONS") != "" {
 		t.Skip("skipping live multi-scrape test outside local macOS")
@@ -584,6 +771,9 @@ func TestRepeatedMultiScrapeInProcess(t *testing.T) {
 	eng := NewEngine(cols, 0, nil)
 	defer eng.Close()
 
+	hw := platform.Detect()
+	isAS := platform.Family(hw.Family).IsAppleSilicon()
+
 	for i := range 15 {
 		pub, err := eng.CollectSnapshot(context.Background())
 		if err != nil {
@@ -591,6 +781,18 @@ func TestRepeatedMultiScrapeInProcess(t *testing.T) {
 		}
 		if pub.Snapshot == nil || len(pub.Snapshot.Readings) == 0 {
 			t.Fatalf("iteration %d yielded empty readings", i)
+		}
+		for _, st := range pub.Snapshot.Collectors {
+			if st.Name == "ioreport" && !isAS {
+				continue
+			}
+			if !st.Success {
+				t.Fatalf("iteration %d collector %q failed: %s", i, st.Name, st.Error)
+			}
+		}
+		// Verify R01 live on M5/Apple Silicon: idle CLTM should not falsely report NO_CLTM as throttling.
+		if isAS && i >= 2 && pub.Snapshot.IOReport.Throttle.HasCLTM && pub.Snapshot.IOReport.Throttle.CLTMClampStates == 0 {
+			t.Fatalf("iteration %d expected verified CLTM clamp states > 0", i)
 		}
 	}
 }

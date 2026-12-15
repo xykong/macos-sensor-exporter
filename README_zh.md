@@ -32,15 +32,15 @@
 
 | 参数 | 采集器 | 说明与边界 |
 |---|---|---|
-| `--collector-ioreport` | `ioreport` | 运行时 `dlopen` 加载 `/usr/lib/libIOReport.dylib`（无私有库链接硬依赖），输出单调累计能量、非阻塞平均功耗、GPU CLTM 热节流及 `UVWarn` 欠压告警。注：macOS 26/27 非 root 下部分 CPU/ANE 通道会被系统冻结为 0，采集器会自动排除冻结通道；重载 AI/矩阵计算下建议与 SMC `PSTR` 整机总功耗对照观察。 |
-| `--collector-gui` | `gui` | 通过公开 `SystemConfiguration` / `CoreGraphics` 框架检测交互式桌面 console 会话是否在线（零接触 WindowServer 私有连接）；在 `LaunchDaemon` 等非 GUI 会话下自动省略不可用的 Quartz 标志位。默认不暴露用户名，需导出用户名/UID 请显式启用 `--gui-export-user`。 |
+| `--collector-ioreport` | `ioreport` | 运行时 `dlopen` 加载 `/usr/lib/libIOReport.dylib`（无私有库链接硬依赖），输出正值累计能量、非阻塞平均功耗、经状态名验证的 GPU CLTM 热限频（仅计入 `P1..P15` 等限频态，显式排除 `OFF` 与 `NO_CLTM`）及 `UVWarn` 欠压告警。零值通道会被省略并重置基线；正值恒定通道本身无法仅凭单次采样区分空闲与系统冻结，建议在负载下对照 SMC `PSTR` 观察。 |
+| `--collector-gui` | `gui` | 通过公开 `SystemConfiguration` / `CoreGraphics` 框架检测交互式桌面 console 会话是否在线（零接触 WindowServer 私有连接）；逐字段判断 Quartz 标志有效性（在 `LaunchDaemon` 等非 GUI 会话下自动省略不可用字段）。默认在 Prometheus、JSON 与表格输出中全部脱敏用户名/UID，需导出请显式启用 `--gui-export-user`。 |
 
 ## 配置优先级与 v1 迁移说明
 
-- **优先级**：命令行参数 > `MACOS_SENSOR_*` 环境变量 > YAML 配置文件（`--config`） > 默认值。
+- **优先级**：命令行参数 > `MACOS_SENSOR_*` 环境变量 > YAML 配置文件（`--config`） > 默认值（含 `--verbose` 与 `--log-format`）。
 - **环境变量变更**：v2 统一使用 `MACOS_SENSOR_` 前缀并将连字符映射为下划线（例如 `MACOS_SENSOR_LISTEN_ADDRESS`、`MACOS_SENSOR_METRICS_MODE`、`MACOS_SENSOR_CACHE_TTL`、`MACOS_SENSOR_PATTERN`），替代 v1 的无前缀变量。
-- **配置快速失败**：显式指定不可读或语法错误的 `--config` 文件将直接报错退出，避免静默回退到默认监听地址。
-- **Legacy 兼容契约（`--metrics-mode=legacy|both`）**：保留 v1.1.1 实际导出的温度/供电轨指标、1-based 风扇转速（`sensor_fan_*_rpm{index="1"}`）与真实笔记本电池指标，并统一规范每族 `HELP`；台式机虚假电池 0 值与跨架构异常传感器（如 Intel `59,701 °C` 或 Apple Silicon `4 °C`）已被有意剔除。
+- **配置严格校验与快速失败**：不可读的显式 `--config` 文件以及错误类型字段（如非字符串 `listen-address`、非法端口、非法 `cache-ttl` 或布尔值）直接报错退出，绝不静默回退到通配监听地址或零值。
+- **Legacy 过渡模式（`--metrics-mode=legacy|both`）**：尽力兼容 v1.1.1 已验证指标契约，包括供电轨、1-based 风扇转速（`sensor_fan_*_rpm{index="1"}`）、布尔值 `sensor_battery_battery_power`（`0`/`1`，与 v1 `BATP` 语义一致）、电池功率 `sensor_battery_power_watt` 及常用别名（`Airflow Left/Right`、`Battery 1..3`、`Battery Rail`），并统一每族 `HELP`。台式机虚假电池 0 值、`F%dSf` 标志位与跨架构异常传感器（Intel `59,701 °C`、Apple Silicon `4 °C`）已有意剔除；Apple Silicon `Tp*`/`Te*` 温度采用保留键名的中性命名。
 
 ## 使用方式
 

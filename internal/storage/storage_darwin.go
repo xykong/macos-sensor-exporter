@@ -29,16 +29,21 @@ func (c *Collector) Collect(_ context.Context, snap *model.Snapshot) (uint64, er
 	var raw [C.MSE_MAX_STORAGE_DEVICES]C.mse_storage_device_t
 	var truncated C.int
 	n := int(C.mse_storage_collect(&raw[0], &truncated))
+	if n < 0 {
+		return 0, fmt.Errorf("failed to enumerate IOBlockStorageDevice services")
+	}
 	snap.StorageTrunc = truncated != 0
 
 	for i := range n {
 		r := raw[i]
+		hasStableID := uint64(r.registry_id) != 0
 		id := fmt.Sprintf("0x%x", uint64(r.registry_id))
-		if uint64(r.registry_id) == 0 {
+		if !hasStableID {
 			id = fmt.Sprintf("idx_%d", i)
 		}
 		snap.Storage = append(snap.Storage, model.StorageDeviceInfo{
 			ID:                    id,
+			HasStableID:           hasStableID,
 			Device:                strings.ToValidUTF8(strings.TrimSpace(C.GoString(&r.device[0])), "?"),
 			Model:                 strings.ToValidUTF8(strings.TrimSpace(C.GoString(&r.model[0])), "?"),
 			HasIOStats:            r.has_io_stats != 0,

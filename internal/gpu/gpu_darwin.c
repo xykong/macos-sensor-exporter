@@ -170,17 +170,17 @@ int mse_gpu_collect(mse_gpu_entry_t out[MSE_MAX_GPUS], int *out_truncated) {
         *out_truncated = 0;
     }
     if (out == NULL) {
-        return 0;
+        return -1;
     }
 
     CFMutableDictionaryRef match = IOServiceMatching("IOAccelerator");
     if (match == NULL) {
-        return 0;
+        return -1;
     }
 
     io_iterator_t iter = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) {
-        return 0;
+        return -1;
     }
 
     mse_gpu_enum_ops_t ops = {

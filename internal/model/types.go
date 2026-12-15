@@ -34,7 +34,7 @@ type Reading struct {
 	Source   string   `json:"source"`   // "smc", "hid"
 	Group    string   `json:"group"`    // "cpu", "gpu", "soc", "pmu", "nand", "battery", "system", "ambient", "power_supply", "thunderbolt", "pcie", "other"
 	Sensor   string   `json:"sensor"`   // normalized semantic sensor name
-	Key      string   `json:"key"`      // raw hardware key or disambiguated HID service identifier
+	Key      string   `json:"key"`      // raw hardware key or stable HID service identifier
 	Value    float64  `json:"value"`    // decoded numeric value
 	Unit     Unit     `json:"unit"`     // base unit
 	LegacyID string   `json:"legacyId"` // human description for legacy v1 compatibility
@@ -83,14 +83,15 @@ type ThermalInfo struct {
 // GPUInfo captures IOAccelerator / AGXAccelerator telemetry with stable registry ID.
 type GPUInfo struct {
 	ID                   string  `json:"id"` // stable IORegistry entry ID (hex)
+	HasStableID          bool    `json:"hasStableId"`
 	Index                int     `json:"index"`
 	Model                string  `json:"model"`
-	DeviceUtilization    float64 `json:"deviceUtilization"`     // 0..1
-	RendererUtilization  float64 `json:"rendererUtilization"`   // 0..1
-	TilerUtilization     float64 `json:"tilerUtilization"`      // 0..1
-	AllocatedMemoryBytes float64 `json:"allocatedMemoryBytes"`  // bytes
-	InUseMemoryBytes     float64 `json:"inUseMemoryBytes"`      // bytes
-	RecoveryCount        uint64  `json:"recoveryCount"`         // GPU hang/reset counter
+	DeviceUtilization    float64 `json:"deviceUtilization"`    // 0..1
+	RendererUtilization  float64 `json:"rendererUtilization"`  // 0..1
+	TilerUtilization     float64 `json:"tilerUtilization"`     // 0..1
+	AllocatedMemoryBytes float64 `json:"allocatedMemoryBytes"` // bytes
+	InUseMemoryBytes     float64 `json:"inUseMemoryBytes"`     // bytes
+	RecoveryCount        uint64  `json:"recoveryCount"`        // GPU hang/reset counter
 	HasDeviceUtilization bool    `json:"hasDeviceUtilization"`
 	HasRendererUtil      bool    `json:"hasRendererUtil"`
 	HasTilerUtil         bool    `json:"hasTilerUtil"`
@@ -120,19 +121,27 @@ type BatteryInfo struct {
 	AdapterAmperes       float64 `json:"adapterAmperes"`
 	HasExternalConnected bool    `json:"hasExternalConnected"`
 	HasIsCharging        bool    `json:"hasIsCharging"`
+	HasFullyCharged      bool    `json:"hasFullyCharged"`
 	HasCycleCount        bool    `json:"hasCycleCount"`
 	HasDesignCycleCount  bool    `json:"hasDesignCycleCount"`
+	HasRawMaxCapacity    bool    `json:"hasRawMaxCapacity"`
+	HasDesignCapacity    bool    `json:"hasDesignCapacity"`
+	HasCurrentCapacity   bool    `json:"hasCurrentCapacity"`
 	HasHealthRatio       bool    `json:"hasHealthRatio"`
 	HasChargeRatio       bool    `json:"hasChargeRatio"`
 	HasTemperature       bool    `json:"hasTemperature"`
 	HasPower             bool    `json:"hasPower"`
 	HasAdapter           bool    `json:"hasAdapter"`
+	HasAdapterWatts      bool    `json:"hasAdapterWatts"`
+	HasAdapterVolts      bool    `json:"hasAdapterVolts"`
+	HasAdapterAmperes    bool    `json:"hasAdapterAmperes"`
 }
 
 // StorageDeviceInfo captures IOBlockStorageDriver statistics and optional NVMe SMART telemetry
 // with stable identity and per-field validity so absent properties never reset counters to zero.
 type StorageDeviceInfo struct {
-	ID                  string `json:"id"`     // stable IORegistry entry ID (hex)
+	ID                  string `json:"id"` // stable IORegistry entry ID (hex)
+	HasStableID         bool   `json:"hasStableId"`
 	Device              string `json:"device"` // BSD name or reg_<id>
 	Model               string `json:"model"`
 	BytesReadTotal      uint64 `json:"bytesReadTotal"`
@@ -157,9 +166,9 @@ type StorageDeviceInfo struct {
 	HasSMART              bool    `json:"hasSmart"`
 	HasSMARTTemperature   bool    `json:"hasSmartTemperature"`
 	TemperatureCelsius    float64 `json:"temperatureCelsius,omitempty"`
-	AvailableSpareRatio   float64 `json:"availableSpareRatio,omitempty"`   // 0..1
-	SpareThresholdRatio   float64 `json:"spareThresholdRatio,omitempty"`   // 0..1
-	PercentageUsedRatio   float64 `json:"percentageUsedRatio,omitempty"`   // 0..1+ (1.0 = 100% rated wear)
+	AvailableSpareRatio   float64 `json:"availableSpareRatio,omitempty"` // 0..1
+	SpareThresholdRatio   float64 `json:"spareThresholdRatio,omitempty"` // 0..1
+	PercentageUsedRatio   float64 `json:"percentageUsedRatio,omitempty"` // 0..1+ (1.0 = 100% rated wear)
 	CriticalWarning       uint8   `json:"criticalWarning,omitempty"`
 	MediaErrorsTotal      float64 `json:"mediaErrorsTotal,omitempty"`      // full 128-bit decoded value
 	DataBytesWrittenTotal float64 `json:"dataBytesWrittenTotal,omitempty"` // full 128-bit NVMe SMART lifetime bytes written
@@ -175,21 +184,22 @@ type IOReportEnergyChannel struct {
 	EnergyJoules float64 `json:"energyJoules"` // cumulative joules
 	PowerWatts   float64 `json:"powerWatts"`   // derived delta watts across valid interval
 	HasPower     bool    `json:"hasPower"`
-	Active       bool    `json:"active"` // true when non-zero (not frozen/restricted)
+	Active       bool    `json:"active"` // true when positive cumulative energy observed
 }
 
 // IOReportThrottleInfo represents GPU CLTM / UVWarn counters with per-field validity.
 type IOReportThrottleInfo struct {
-	Available           bool   `json:"available"`
-	HasUVWarnInstances  bool   `json:"hasUvWarnInstances"`
-	HasUVWarnActive     bool   `json:"hasUvWarnActive"`
-	HasCLTM             bool   `json:"hasCltm"`
-	UVWarnInstances     uint64 `json:"uvWarnInstances"`
-	UVWarnActive        uint64 `json:"uvWarnActive"`
-	CLTMStatesCount     int    `json:"cltmStatesCount"`
-	CLTMThrottledTicks  uint64 `json:"cltmThrottledTicks"`  // cumulative throttled residency ticks
-	CLTMIntervalActive  bool   `json:"cltmIntervalActive"`  // true if throttled residency increased in last interval
-	HasCLTMInterval     bool   `json:"hasCltmInterval"`
+	Available          bool   `json:"available"`
+	HasUVWarnInstances bool   `json:"hasUvWarnInstances"`
+	HasUVWarnActive    bool   `json:"hasUvWarnActive"`
+	HasCLTM            bool   `json:"hasCltm"`
+	UVWarnInstances    uint64 `json:"uvWarnInstances"`
+	UVWarnActive       uint64 `json:"uvWarnActive"`
+	CLTMStatesCount    int    `json:"cltmStatesCount"`
+	CLTMClampStates    int    `json:"cltmClampStates"`
+	CLTMThrottledTicks uint64 `json:"cltmThrottledTicks"` // cumulative residency ticks across verified clamp states only (excludes OFF/NO_CLTM)
+	CLTMIntervalActive bool   `json:"cltmIntervalActive"` // true if verified clamp residency increased in last interval
+	HasCLTMInterval    bool   `json:"hasCltmInterval"`
 }
 
 // IOReportData aggregates opt-in libIOReport telemetry.
@@ -200,17 +210,23 @@ type IOReportData struct {
 	OverflowCount uint64                  `json:"overflowCount,omitempty"`
 }
 
-// GUISessionInfo captures active macOS console GUI session status with explicit CGSession availability.
+// GUISessionInfo captures active macOS console GUI session status with explicit per-field validity.
+// ConsoleUser and ConsoleUID are omitted unless ExportUser is explicitly enabled.
 type GUISessionInfo struct {
-	Available       bool   `json:"available"`
-	Active          bool   `json:"active"`
-	ConsoleUser     string `json:"consoleUser,omitempty"`
-	ConsoleUID      uint32 `json:"consoleUid,omitempty"`
-	HasConsoleUser  bool   `json:"hasConsoleUser"`
-	ExportUser      bool   `json:"exportUser"`
-	HasCGSession    bool   `json:"hasCgSession"`
-	OnConsole       bool   `json:"onConsole"`
-	LoginDone       bool   `json:"loginDone"`
+	Available             bool   `json:"available"`
+	Active                bool   `json:"active"`
+	ConsoleUser           string `json:"consoleUser,omitempty"`
+	ConsoleUID            uint32 `json:"consoleUid,omitempty"`
+	HasConsoleUser        bool   `json:"hasConsoleUser"`
+	ExportUser            bool   `json:"exportUser"`
+	HasCGSession          bool   `json:"hasCgSession"`
+	HasOnConsole          bool   `json:"hasOnConsole"`
+	OnConsole             bool   `json:"onConsole"`
+	HasLoginDone          bool   `json:"hasLoginDone"`
+	LoginDone             bool   `json:"loginDone"`
+	SessionUID            uint32 `json:"sessionUid,omitempty"`
+	HasSessionUID         bool   `json:"hasSessionUid"`
+	SessionMatchesConsole bool   `json:"sessionMatchesConsole"`
 }
 
 // SelfStats captures the exporter's own Mach port and memory footprint.
@@ -232,26 +248,26 @@ type CollectorStats struct {
 
 // Snapshot holds one complete, coherent scrape across all enabled collectors.
 type Snapshot struct {
-	Generation  uint64              `json:"generation"`
-	CollectedAt time.Time           `json:"collectedAt"`
+	Generation   uint64              `json:"generation"`
+	CollectedAt  time.Time           `json:"collectedAt"`
 	Hardware     HardwareInfo        `json:"hardware"`
 	Readings     []Reading           `json:"readings,omitempty"`
 	SMCTrunc     bool                `json:"smcTruncated,omitempty"`
 	HIDTrunc     bool                `json:"hidTruncated,omitempty"`
 	FanCount     int                 `json:"fanCount,omitempty"`
-	HasFanCount bool                `json:"hasFanCount,omitempty"`
-	Fans        []FanReading        `json:"fans,omitempty"`
-	FanForce    *bool               `json:"fanForce,omitempty"`
-	Thermal     ThermalInfo         `json:"thermal"`
-	GPUs        []GPUInfo           `json:"gpus,omitempty"`
-	GPUTrunc    bool                `json:"gpuTruncated,omitempty"`
-	Battery     BatteryInfo         `json:"battery"`
-	Storage     []StorageDeviceInfo `json:"storage,omitempty"`
-	StorageTrunc bool               `json:"storageTruncated,omitempty"`
-	IOReport    IOReportData        `json:"ioreport"`
-	GUISession  GUISessionInfo      `json:"guiSession"`
-	Self        SelfStats           `json:"self"`
-	Collectors  []CollectorStats    `json:"collectors,omitempty"`
+	HasFanCount  bool                `json:"hasFanCount,omitempty"`
+	Fans         []FanReading        `json:"fans,omitempty"`
+	FanForce     *bool               `json:"fanForce,omitempty"`
+	Thermal      ThermalInfo         `json:"thermal"`
+	GPUs         []GPUInfo           `json:"gpus,omitempty"`
+	GPUTrunc     bool                `json:"gpuTruncated,omitempty"`
+	Battery      BatteryInfo         `json:"battery"`
+	Storage      []StorageDeviceInfo `json:"storage,omitempty"`
+	StorageTrunc bool                `json:"storageTruncated,omitempty"`
+	IOReport     IOReportData        `json:"ioreport"`
+	GUISession   GUISessionInfo      `json:"guiSession"`
+	Self         SelfStats           `json:"self"`
+	Collectors   []CollectorStats    `json:"collectors,omitempty"`
 }
 
 // Collector is implemented by every modular hardware/platform telemetry collector.
@@ -263,17 +279,16 @@ type Collector interface {
 
 // GuardThresholds defines domain plausibility bounds to reject sentinel or cross-arch corrupt readings.
 const (
-	MinTempCelsius   = 5.0
-	MaxTempCelsius   = 130.0
-	MinPowerWatts    = 0.001
-	MaxPowerWatts    = 1500.0
-	MinVoltageVolts  = 0.1
-	MaxVoltageVolts  = 60.0
-	MinCurrentAmps   = 0.001
-	MaxCurrentAmps   = 200.0
-	MinFanRPM        = 0.0
-	MaxFanRPM        = 20000.0
-	GatedTempCelsius = 40.0
+	MinTempCelsius  = 5.0
+	MaxTempCelsius  = 130.0
+	MinPowerWatts   = 0.001
+	MaxPowerWatts   = 1500.0
+	MinVoltageVolts = 0.1
+	MaxVoltageVolts = 60.0
+	MinCurrentAmps  = 0.001
+	MaxCurrentAmps  = 200.0
+	MinFanRPM       = 0.0
+	MaxFanRPM       = 20000.0
 )
 
 // ValidateReading enforces finite numeric and domain-specific physical bounds.

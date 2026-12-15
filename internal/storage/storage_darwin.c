@@ -257,17 +257,17 @@ int mse_storage_collect(mse_storage_device_t out[MSE_MAX_STORAGE_DEVICES], int *
         *out_truncated = 0;
     }
     if (out == NULL) {
-        return 0;
+        return -1;
     }
 
     CFMutableDictionaryRef match = IOServiceMatching("IOBlockStorageDevice");
     if (match == NULL) {
-        return 0;
+        return -1;
     }
 
     io_iterator_t iter = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iter) != KERN_SUCCESS) {
-        return 0;
+        return -1;
     }
 
     mse_storage_enum_ops_t ops = {

@@ -32,15 +32,15 @@ English | [简体中文](README_zh.md)
 
 | Flag | Collector | Notes |
 |---|---|---|
-| `--collector-ioreport` | `ioreport` | Dynamically loads `/usr/lib/libIOReport.dylib` (no link-time private dependency). Exposes active monotonic energy counters (`joules_total`), non-blocking derived watts, GPU CLTM throttling, and `UVWarn`. Note: on macOS 26/27 rootless, some CPU/ANE channels may be frozen by the OS and are automatically excluded; compare against SMC `PSTR` under heavy matrix/AI workloads. |
-| `--collector-gui` | `gui` | Monitors whether an interactive macOS console user desktop session is active (`SCDynamicStoreCopyConsoleUser` / `CGSessionCopyCurrentDictionary`, zero private WindowServer IPC). Omits unavailable Quartz flags when running outside a GUI session (e.g. `LaunchDaemon`). Pass `--gui-export-user` to opt in to exporting console username/UID via `macos_gui_session_user_info`. |
+| `--collector-ioreport` | `ioreport` | Dynamically loads `/usr/lib/libIOReport.dylib` (no link-time private dependency). Exposes positive cumulative energy counters (`joules_total`), non-blocking derived watts, verified GPU CLTM clamp residency (`P1..P15`, explicitly excluding `OFF` and `NO_CLTM`), and `UVWarn`. Zero-value channels are omitted (resetting baselines); positive constant counters cannot distinguish idle subsystems from OS-restricted ones without comparing against SMC `PSTR` under load. |
+| `--collector-gui` | `gui` | Monitors whether an interactive macOS console user desktop session is active (`SCDynamicStoreCopyConsoleUser` / `CGSessionCopyCurrentDictionary`, zero private WindowServer IPC). Tracks each Quartz field independently (omitting unavailable flags when running outside a GUI session such as a `LaunchDaemon`). Pass `--gui-export-user` to opt in to exporting console username/UID (redacted in Prometheus, JSON, and table output by default). |
 
 ## Configuration & Migration from v1
 
-- **Precedence**: CLI flag > `MACOS_SENSOR_*` environment variable > YAML config file (`--config`) > default.
+- **Precedence**: CLI flag > `MACOS_SENSOR_*` environment variable > YAML config file (`--config`) > default (including `--verbose` and `--log-format`).
 - **Environment variables (v2 change)**: v2 uses the `MACOS_SENSOR_` prefix with hyphens mapped to underscores (e.g., `MACOS_SENSOR_LISTEN_ADDRESS`, `MACOS_SENSOR_METRICS_MODE`, `MACOS_SENSOR_CACHE_TTL`, `MACOS_SENSOR_PATTERN`) instead of v1's unprefixed variables.
-- **Fail-fast config**: Explicitly passing an unreadable or malformed `--config` file exits with an error rather than falling back to defaults.
-- **Legacy compatibility (`--metrics-mode=legacy|both`)**: Preserves v1.1.1 wire names for temperatures, rails, 1-based fan speeds (`sensor_fan_*_rpm{index="1"}`), and real laptop battery telemetry, with canonicalized family `HELP` strings. Fake desktop battery zeros and corrupt sentinel temperatures (e.g. `59,701 °C` on Intel or `4 °C` on Apple Silicon) are intentionally excluded.
+- **Strict fail-fast config**: Unreadable explicit `--config` files and invalid option types (e.g., non-string `listen-address`, invalid `port`, malformed `cache-ttl` or booleans) fail fast instead of silently falling back to wildcard listeners or zero defaults.
+- **Legacy transition mode (`--metrics-mode=legacy|both`)**: Best-effort migration layer preserving verified v1.1.1 wire contracts for rails, 1-based fan speeds (`sensor_fan_*_rpm{index="1"}`), boolean `sensor_battery_battery_power` (`0`/`1`, matching v1 `BATP`), `sensor_battery_power_watt`, and well-known aliases (`Airflow Left/Right`, `Battery 1..3`, `Battery Rail`), with canonicalized family `HELP` strings. Fake desktop battery zeros, `F%dSf` bitmasks, and corrupt sentinel temperatures (`59,701 °C` on Intel, `4 °C` on Apple Silicon) are intentionally excluded; neutral Apple Silicon `Tp*`/`Te*` thermal keys use key-preserving names rather than assumed core tiers.
 
 ## Usage
 

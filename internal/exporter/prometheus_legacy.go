@@ -135,12 +135,18 @@ func emitLegacy(ch chan<- prometheus.Metric, snap *model.Snapshot) {
 		}
 	}
 
-	// Battery: emit v1-compatible battery legacy metrics only when a real battery is present.
+	// Battery: emit v1.1.1-compatible legacy metrics when a real battery is present.
+	// Note: v1.1.1's sensor_battery_battery_power was a boolean (BATP: 1=on battery, 0=AC),
+	// NOT watts; preserve boolean semantics there and emit watts under sensor_battery_power_watt.
 	if snap.Battery.Present {
 		b := snap.Battery
 		emitOne("sensor_battery_battery_count", "Battery Battery Count", "", "", 1)
+		emitOne("sensor_battery_battery_info", "Battery Battery Info", "", "", 1)
+		if b.HasExternalConnected {
+			emitOne("sensor_battery_battery_power", "Battery Battery Power", "", "", boolToFloat(!b.ExternalConnected))
+		}
 		if b.HasPower {
-			emitOne("sensor_battery_battery_power", "Battery Battery Power", "", "", b.PowerWatts)
+			emitOne("sensor_battery_power_watt", "Battery Power", "", "", b.PowerWatts)
 		}
 		if b.HasTemperature {
 			emitOne("sensor_battery_battery_temperature_celsius", "Battery Battery Temperature", "", "", b.TemperatureCelsius)

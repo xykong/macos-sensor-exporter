@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os/signal"
 	"path"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -17,6 +18,10 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+// literalMetricsPathRe enforces a strict literal path alphabet (rejecting Go 1.22 ServeMux
+// wildcards `{name}`, percent-escapes `/%68ealthz`, whitespace, queries, and control bytes).
+var literalMetricsPathRe = regexp.MustCompile(`^/[A-Za-z0-9._~/-]+$`)
 
 // ServerConfig configures the hardened Prometheus HTTP server.
 type ServerConfig struct {
@@ -30,16 +35,13 @@ type ServerConfig struct {
 }
 
 // ValidateMetricsPath verifies that metricsPath is a safe, literal, non-reserved HTTP path
-// before registering handlers on http.ServeMux (preventing route panics or ambiguity).
+// before constructing the HTTP handler (preventing ServeMux syntax panics or route shadowing).
 func ValidateMetricsPath(metricsPath string) error {
 	if metricsPath == "" {
 		return fmt.Errorf("metrics path must not be empty")
 	}
-	if !strings.HasPrefix(metricsPath, "/") {
-		return fmt.Errorf("metrics path %q must start with '/'", metricsPath)
-	}
-	if strings.ContainsAny(metricsPath, " \t\r\n?#") {
-		return fmt.Errorf("metrics path %q must not contain whitespace, query, or fragment characters", metricsPath)
+	if !literalMetricsPathRe.MatchString(metricsPath) {
+		return fmt.Errorf("metrics path %q must be a literal absolute path using only [A-Za-z0-9._~/-]", metricsPath)
 	}
 	if strings.Contains(metricsPath, "//") {
 		return fmt.Errorf("metrics path %q must not contain duplicate slashes", metricsPath)
@@ -54,7 +56,9 @@ func ValidateMetricsPath(metricsPath string) error {
 	return nil
 }
 
-// NewHTTPHandler constructs the Prometheus registry and hardened HTTP handler without binding a socket.
+// NewHTTPHandler constructs the Prometheus registry and hardened exact-path HTTP handler
+// without binding a socket. Uses exact URL.Path matching rather than Go 1.22 ServeMux
+// pattern syntax, and HTTPErrorOnError so total hardware acquisition failures return HTTP 500.
 func NewHTTPHandler(engine *Engine, cfg ServerConfig) (http.Handler, *prometheus.Registry, error) {
 	logger := cfg.Logger
 	if logger == nil {
@@ -77,35 +81,33 @@ func NewHTTPHandler(engine *Engine, cfg ServerConfig) (http.Handler, *prometheus
 		return nil, nil, err
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle(cfg.MetricsPath, promhttp.HandlerFor(reg, promhttp.HandlerOpts{
+	promHandler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{
 		ErrorLog:            slog.NewLogLogger(logger.Handler(), slog.LevelError),
-		ErrorHandling:       promhttp.ContinueOnError,
+		ErrorHandling:       promhttp.HTTPErrorOnError,
 		MaxRequestsInFlight: 8,
 		Timeout:             12 * time.Second,
-	}))
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/healthz" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("OK\n"))
-	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = fmt.Fprintf(w,
-			"<html><head><title>macos-sensor-exporter</title></head><body><h1>macos-sensor-exporter %s</h1><p><a href=\"%s\">Metrics</a> | <a href=\"/healthz\">Health</a></p></body></html>\n",
-			html.EscapeString(cfg.Build.Version), html.EscapeString(cfg.MetricsPath),
-		)
 	})
 
-	return mux, reg, nil
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case cfg.MetricsPath:
+			promHandler.ServeHTTP(w, r)
+		case "/healthz":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK\n"))
+		case "/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprintf(w,
+				"<html><head><title>macos-sensor-exporter</title></head><body><h1>macos-sensor-exporter %s</h1><p><a href=\"%s\">Metrics</a> | <a href=\"/healthz\">Health</a></p></body></html>\n",
+				html.EscapeString(cfg.Build.Version), html.EscapeString(cfg.MetricsPath),
+			)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	return handler, reg, nil
 }
 
 // Serve starts the hardened HTTP server and shuts down cleanly within bounded time on SIGINT/SIGTERM.
@@ -155,7 +157,7 @@ func Serve(ctx context.Context, engine *Engine, cfg ServerConfig) error {
 
 	select {
 	case err := <-errCh:
-		engine.Close()
+		_ = engine.CloseWithTimeout(2 * time.Second)
 		return err
 	case <-sigCtx.Done():
 		logger.Info("shutting down macos-sensor-exporter gracefully")

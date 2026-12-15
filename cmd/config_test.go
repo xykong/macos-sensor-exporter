@@ -10,6 +10,10 @@ import (
 )
 
 func newTestStartCmd() *cobra.Command {
+	root := &cobra.Command{Use: "macos-sensor-exporter"}
+	root.PersistentFlags().BoolP("verbose", "v", false, "")
+	root.PersistentFlags().String("log-format", "text", "")
+
 	c := &cobra.Command{Use: "start"}
 	f := c.Flags()
 	f.String("listen-address", "", "")
@@ -21,6 +25,10 @@ func newTestStartCmd() *cobra.Command {
 	f.Bool("collector-ioreport", false, "")
 	f.Bool("collector-gui", false, "")
 	f.Bool("gui-export-user", false, "")
+	f.Bool("smc-discover-all", false, "")
+	f.Bool("hid-force", false, "")
+	f.Bool("include-go-metrics", false, "")
+	root.AddCommand(c)
 	return c
 }
 
@@ -38,14 +46,12 @@ func TestConfigPrecedenceAndHyphenEnvVars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadCommandConfig file: %v", err)
 	}
-	if got := v1.GetString("listen-address"); got != "127.0.0.1:19001" {
-		t.Fatalf("file listen-address = %q, want 127.0.0.1:19001", got)
+	opts1, err := resolveStartOptions(v1)
+	if err != nil {
+		t.Fatalf("resolveStartOptions file: %v", err)
 	}
-	if got := v1.GetString("metrics-mode"); got != "legacy" {
-		t.Fatalf("file metrics-mode = %q, want legacy", got)
-	}
-	if got := v1.GetDuration("cache-ttl"); got != 3*time.Second {
-		t.Fatalf("file cache-ttl = %s, want 3s", got)
+	if opts1.server.ListenAddress != "127.0.0.1:19001" || opts1.server.MetricsMode != "legacy" || opts1.cacheTTL != 3*time.Second {
+		t.Fatalf("unexpected file options: %+v", opts1)
 	}
 
 	// 2. MACOS_SENSOR_* hyphen-translated env vars override config file.
@@ -58,14 +64,12 @@ func TestConfigPrecedenceAndHyphenEnvVars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadCommandConfig env: %v", err)
 	}
-	if got := v2.GetString("listen-address"); got != "127.0.0.1:19009" {
-		t.Fatalf("env MACOS_SENSOR_LISTEN_ADDRESS ignored: got %q, want 127.0.0.1:19009", got)
+	opts2, err := resolveStartOptions(v2)
+	if err != nil {
+		t.Fatalf("resolveStartOptions env: %v", err)
 	}
-	if got := v2.GetString("metrics-mode"); got != "both" {
-		t.Fatalf("env MACOS_SENSOR_METRICS_MODE ignored: got %q, want both", got)
-	}
-	if got := v2.GetDuration("cache-ttl"); got != 5*time.Second {
-		t.Fatalf("env MACOS_SENSOR_CACHE_TTL ignored: got %s, want 5s", got)
+	if opts2.server.ListenAddress != "127.0.0.1:19009" || opts2.server.MetricsMode != "both" || opts2.cacheTTL != 5*time.Second {
+		t.Fatalf("unexpected env options: %+v", opts2)
 	}
 
 	// 3. Explicit CLI flag overrides env var.
@@ -77,8 +81,47 @@ func TestConfigPrecedenceAndHyphenEnvVars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadCommandConfig flag: %v", err)
 	}
-	if got := v3.GetString("listen-address"); got != "127.0.0.1:19999" {
-		t.Fatalf("flag listen-address = %q, want 127.0.0.1:19999", got)
+	opts3, err := resolveStartOptions(v3)
+	if err != nil {
+		t.Fatalf("resolveStartOptions flag: %v", err)
+	}
+	if opts3.server.ListenAddress != "127.0.0.1:19999" {
+		t.Fatalf("flag listen-address = %q, want 127.0.0.1:19999", opts3.server.ListenAddress)
+	}
+}
+
+// TestInvalidYAMLFieldTypesFailFast verifies R11:
+// malformed YAML option types fail fast instead of coercing to wildcard listeners or zero values.
+func TestInvalidYAMLFieldTypesFailFast(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{"listen_address_list", "listen-address:\n  - 127.0.0.1:9101\n"},
+		{"listen_address_bad_syntax", "listen-address: not-a-host-port\n"},
+		{"port_invalid_string", "port: invalid\n"},
+		{"port_out_of_range", "port: 70000\n"},
+		{"cache_ttl_malformed", "cache-ttl: notaduration\n"},
+		{"cache_ttl_negative", "cache-ttl: -5s\n"},
+		{"bool_malformed", "collector-gui: maybe\n"},
+		{"log_format_invalid", "log-format: xml\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "bad.yaml")
+			if err := os.WriteFile(cfgPath, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("write bad config: %v", err)
+			}
+			c := newTestStartCmd()
+			v, err := loadCommandConfig(c, cfgPath)
+			if err != nil {
+				return // rejected during loadCommandConfig (e.g. bad log-format/verbose)
+			}
+			if _, err := resolveStartOptions(v); err == nil {
+				t.Fatalf("R11 violation: expected error for malformed YAML (%s), got nil", tc.name)
+			}
+		})
 	}
 }
 
