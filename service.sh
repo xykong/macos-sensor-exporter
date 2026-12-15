@@ -30,7 +30,8 @@ _INSTALL_ORIG_LOADED=0
 _INSTALL_ORIG_RUNNING=0
 _INSTALL_ORIG_PID=""
 _INSTALL_ORIG_LSTART=""
-_INSTALL_ROLLED_BACK=0
+_INSTALL_ROLLBACK_STATE="none"
+_INSTALL_PENDING_SIG=""
 
 print_usage() {
     cat <<EOF
@@ -125,9 +126,19 @@ validate_recoverable_plist() {
         if ! prog_out="$(plutil -extract Program raw -o - "$plist_file" 2>/dev/null; rc=$?; printf 'X'; exit "$rc")"; then
             return 1
         fi
-        if [ "$prog_out" = "$(printf '\nX')" ] || [ "$prog_out" = "X" ]; then
-            return 1
-        fi
+        # launchd.plist(5): explicit Program MUST be a non-empty absolute path starting with '/'
+        # (even when ProgramArguments is also provided); relative paths are only valid in
+        # ProgramArguments[0] when Program is omitted (R24k).
+        case "$prog_out" in
+            /*)
+                if [ "$prog_out" = "$(printf '/\nX')" ]; then
+                    return 1
+                fi
+                ;;
+            *)
+                return 1
+                ;;
+        esac
         has_launch=1
     fi
 
@@ -209,28 +220,42 @@ query_service_state() {
     local print_out="" parsed="" state="" pid=""
     if print_out="$(launchctl print "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null)"; then
         parsed="$(printf '%s\n' "$print_out" | awk '
-            BEGIN { depth = 0; state = ""; pid = "" }
+            BEGIN { depth = 0; state = ""; pid = ""; bad_state = 0 }
             {
                 if (depth <= 1) {
-                    if (state == "" && match($0, /^[[:space:]]*state[[:space:]]*=[[:space:]]*([^[:space:]|]+)/)) {
+                    if (state == "" && bad_state == 0 && match($0, /^[[:space:]]*state[[:space:]]*=[[:space:]]*[^[:space:]]/)) {
                         line = $0
                         sub(/^[[:space:]]*state[[:space:]]*=[[:space:]]*/, "", line)
-                        sub(/[[:space:]|].*$/, "", line)
-                        state = line
+                        sub(/[[:space:]]+$/, "", line)
+                        if (index(line, "|") > 0) {
+                            bad_state = 1
+                        } else {
+                            state = line
+                        }
                     }
                     if (pid == "" && match($0, /^[[:space:]]*pid[[:space:]]*=[[:space:]]*[1-9][0-9]*[[:space:]]*$/)) {
                         line = $0
                         sub(/^[[:space:]]*pid[[:space:]]*=[[:space:]]*/, "", line)
-                        sub(/[[:space:]|].*$/, "", line)
+                        sub(/[[:space:]]+$/, "", line)
                         pid = line
                     }
                 }
                 depth += gsub(/\{/, "{", $0) - gsub(/\}/, "}", $0)
             }
-            END { printf "%s|%s\n", state, pid }
+            END {
+                if (bad_state != 0) {
+                    printf "__invalid__|%s\n", pid
+                } else {
+                    printf "%s|%s\n", state, pid
+                }
+            }
         ')"
         state="${parsed%%|*}"
         pid="${parsed#*|}"
+        if [ "$state" = "__invalid__" ]; then
+            printf '2|0||\n'
+            return 0
+        fi
         if [ "$state" = "running" ]; then
             if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
                 printf '0|1|%s|running\n' "$pid"
@@ -323,7 +348,7 @@ wait_until_running() {
             printf '%s\n' "$pid"
             return 0
         fi
-        sleep 0.5
+        sleep 0.5 || true
     done
     return 1
 }
@@ -342,7 +367,7 @@ wait_until_unloaded() {
         if [ "$code" = "1" ] && [ "$running" = "0" ] && ! is_original_pid_alive "$prev_pid" "$prev_lstart"; then
             return 0
         fi
-        sleep 0.5
+        sleep 0.5 || true
     done
     return 1
 }
@@ -390,12 +415,14 @@ _restore_original_registration() {
     return 0
 }
 
-_install_rollback() {
-    if [ "$_INSTALL_ROLLED_BACK" -eq 1 ]; then
-        return 0
+_install_defer_signal() {
+    local sig="$1"
+    if [ -z "$_INSTALL_PENDING_SIG" ]; then
+        _INSTALL_PENDING_SIG="$sig"
     fi
-    _INSTALL_ROLLED_BACK=1
+}
 
+_install_rollback_body() {
     # Phase "unloading": original plist on disk was never modified, but original service unload
     # was initiated (or interrupted mid-teardown). Reuse bounded wait for both label unload and
     # original PID exit before deciding whether to restore registration (R24e, R24g).
@@ -447,8 +474,8 @@ _install_rollback() {
         fi
 
         # ucode == 0: service remained loaded throughout the bounded wait.
-        if [ "$ustate" = "exiting" ]; then
-            echo -e "${RED}Rollback error:${NC} original ${SERVICE_NAME} remained in state=exiting after bounded unload wait; refusing to blind-start (backup preserved at ${_INSTALL_BAK_PLIST:-none})" >&2
+        if [ "$ustate" = "exiting" ] || [ "$ustate" = "removing" ]; then
+            echo -e "${RED}Rollback error:${NC} original ${SERVICE_NAME} remained in state=${ustate} after bounded unload wait; refusing to blind-start (backup preserved at ${_INSTALL_BAK_PLIST:-none})" >&2
             return 1
         fi
         if [ "$_INSTALL_ORIG_RUNNING" -eq 1 ]; then
@@ -527,18 +554,58 @@ _install_rollback() {
     return 0
 }
 
+# Executes bounded rollback atomically with respect to INT/TERM/HUP: distinguishes "running"
+# from "done", defers incoming signals until rollback completes (preserving re-entrancy safety),
+# and re-raises any deferred signal immediately after recovery or backup preservation (R24j).
+_install_rollback() {
+    if [ "$_INSTALL_ROLLBACK_STATE" != "none" ]; then
+        return 0
+    fi
+    _INSTALL_ROLLBACK_STATE="running"
+    trap '_install_defer_signal INT' INT
+    trap '_install_defer_signal TERM' TERM
+    trap '_install_defer_signal HUP' HUP
+
+    local rb_rc=0
+    _install_rollback_body || rb_rc=$?
+    _INSTALL_ROLLBACK_STATE="done"
+
+    if [ -n "${_INSTALL_TMP_PLIST:-}" ] && [ -f "$_INSTALL_TMP_PLIST" ]; then
+        rm -f "$_INSTALL_TMP_PLIST"
+    fi
+    _INSTALL_TMP_PLIST=""
+
+    if [ -n "${_INSTALL_PENDING_SIG:-}" ]; then
+        if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ]; then
+            echo -e "${YELLOW}Note:${NC} backup of original plist preserved at $_INSTALL_BAK_PLIST" >&2
+        fi
+        local pending_sig="$_INSTALL_PENDING_SIG"
+        trap - INT TERM HUP EXIT
+        kill -"$pending_sig" $$
+    fi
+
+    trap '_install_on_signal INT' INT
+    trap '_install_on_signal TERM' TERM
+    trap '_install_on_signal HUP' HUP
+    return "$rb_rc"
+}
+
 _install_cleanup_on_exit() {
-    [ -n "${_INSTALL_TMP_PLIST:-}" ] && [ -f "$_INSTALL_TMP_PLIST" ] && rm -f "$_INSTALL_TMP_PLIST"
+    if [ -n "${_INSTALL_TMP_PLIST:-}" ] && [ -f "$_INSTALL_TMP_PLIST" ]; then
+        rm -f "$_INSTALL_TMP_PLIST"
+    fi
     _INSTALL_TMP_PLIST=""
 
     if [ "$_INSTALL_PHASE" = "done" ]; then
-        [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ] && rm -f "$_INSTALL_BAK_PLIST"
+        if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ]; then
+            rm -f "$_INSTALL_BAK_PLIST"
+        fi
         _INSTALL_BAK_PLIST=""
         return 0
     fi
 
     if [ "$_INSTALL_PHASE" = "unloading" ] || [ "$_INSTALL_PHASE" = "swapping" ] || [ "$_INSTALL_PHASE" = "activating" ]; then
-        if [ "$_INSTALL_ROLLED_BACK" -eq 0 ]; then
+        if [ "$_INSTALL_ROLLBACK_STATE" = "none" ]; then
             _install_rollback || true
         fi
         if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ]; then
@@ -548,15 +615,27 @@ _install_cleanup_on_exit() {
     fi
 
     # Prepare phase (neither original plist nor existing launchd registration was touched).
-    [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ] && rm -f "$_INSTALL_BAK_PLIST"
+    if [ -n "${_INSTALL_BAK_PLIST:-}" ] && [ -f "$_INSTALL_BAK_PLIST" ]; then
+        rm -f "$_INSTALL_BAK_PLIST"
+    fi
     _INSTALL_BAK_PLIST=""
 }
 
 _install_on_signal() {
     local sig="$1"
-    trap - INT TERM HUP EXIT
+    if [ "$_INSTALL_ROLLBACK_STATE" = "running" ]; then
+        _install_defer_signal "$sig"
+        return 0
+    fi
+    _install_defer_signal "$sig"
+    trap '_install_defer_signal INT' INT
+    trap '_install_defer_signal TERM' TERM
+    trap '_install_defer_signal HUP' HUP
+    trap - EXIT
     _install_cleanup_on_exit || true
-    kill -"$sig" $$
+    local pending_sig="$_INSTALL_PENDING_SIG"
+    trap - INT TERM HUP EXIT
+    kill -"$pending_sig" $$
 }
 
 install_service() {
@@ -581,7 +660,8 @@ install_service() {
     _INSTALL_ORIG_RUNNING=0
     _INSTALL_ORIG_PID=""
     _INSTALL_ORIG_LSTART=""
-    _INSTALL_ROLLED_BACK=0
+    _INSTALL_ROLLBACK_STATE="none"
+    _INSTALL_PENDING_SIG=""
     _INSTALL_BAK_PLIST=""
     _INSTALL_TMP_PLIST="$(mktemp "${LAUNCH_AGENTS_DIR}/.${PLIST_FILE}.tmp.XXXXXX")"
 
