@@ -2,6 +2,7 @@ package exporter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -13,8 +14,14 @@ import (
 
 const (
 	defaultAcquireTimeout = 10 * time.Second
+	defaultStallGrace     = 30 * time.Second
 	defaultCloseTimeout   = 3 * time.Second
 )
+
+// ErrNativeStall indicates an active native acquisition remained wedged past both its
+// acquisition deadline and the stall grace window, triggering a bounded self-exit so
+// LaunchAgent/supervisor KeepAlive can restart a clean process.
+var ErrNativeStall = errors.New("native hardware acquisition permanently stalled; exiting for supervisor restart")
 
 // BuildInfo carries compile-time version metadata injected via ldflags.
 type BuildInfo struct {
@@ -54,10 +61,14 @@ type Engine struct {
 	collectors     []model.Collector
 	cacheTTL       time.Duration
 	acquireTimeout time.Duration
+	stallGrace     time.Duration
 	logger         *slog.Logger
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
+
+	fatalStallOnce sync.Once
+	fatalStallCh   chan struct{}
 
 	mu           sync.Mutex
 	closing      bool
@@ -82,9 +93,11 @@ func NewEngine(collectors []model.Collector, cacheTTL time.Duration, logger *slo
 		collectors:     collectors,
 		cacheTTL:       cacheTTL,
 		acquireTimeout: defaultAcquireTimeout,
+		stallGrace:     defaultStallGrace,
 		logger:         logger,
 		rootCtx:        rootCtx,
 		rootCancel:     rootCancel,
+		fatalStallCh:   make(chan struct{}),
 		closeDone:      make(chan struct{}),
 		droppedTotal:   make(map[string]uint64, len(collectors)),
 	}
@@ -97,6 +110,22 @@ func (e *Engine) SetAcquireTimeout(d time.Duration) {
 	if d > 0 {
 		e.acquireTimeout = d
 	}
+}
+
+// SetStallGrace overrides how long a stalled native flight may remain wedged past
+// its deadline before FatalStall() fires for supervised process restart.
+func (e *Engine) SetStallGrace(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if d > 0 {
+		e.stallGrace = d
+	}
+}
+
+// FatalStall returns a channel that is closed once if an active native acquisition
+// stays wedged past its deadline + stallGrace without completing.
+func (e *Engine) FatalStall() <-chan struct{} {
+	return e.fatalStallCh
 }
 
 // BeginShutdown rejects new acquisitions and cancels the shared acquisition context
@@ -155,7 +184,7 @@ func (e *Engine) CloseWithTimeout(timeout time.Duration) error {
 func (e *Engine) IsStalled() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.activeFlight != nil && time.Now().After(e.activeFlight.deadline)
+	return e.activeFlight != nil && !time.Now().Before(e.activeFlight.deadline)
 }
 
 // waitForFlight blocks until f finishes, the shared flight deadline elapses,
@@ -182,17 +211,17 @@ func (e *Engine) waitForFlight(ctx context.Context, f *scrapeFlight) (*Published
 
 // CollectSnapshot returns an immutable generation-consistent snapshot bundle.
 // Concurrent callers share one broadcast done channel (O(1) memory, zero retained waiter slices)
-// and share the flight's absolute deadline and shutdown cancellation signal.
+// and share the single lock-anchored absolute flight deadline and shutdown signal.
 // If an active native acquisition stalls past its deadline, current and subsequent callers
 // fail promptly with context.DeadlineExceeded without stacking waiters or starting overlapping
-// native calls; normal service resumes automatically once the stalled call returns.
+// native calls; if it remains wedged past stallGrace, FatalStall() fires for supervised restart.
 func (e *Engine) CollectSnapshot(ctx context.Context) (*PublishedSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	now := time.Now()
 	e.mu.Lock()
+	now := time.Now()
 	if e.closing {
 		e.mu.Unlock()
 		return nil, context.Canceled
@@ -204,7 +233,7 @@ func (e *Engine) CollectSnapshot(ctx context.Context) (*PublishedSnapshot, error
 	}
 	if e.activeFlight != nil {
 		f := e.activeFlight
-		if now.After(f.deadline) {
+		if !now.Before(f.deadline) {
 			e.mu.Unlock()
 			return nil, context.DeadlineExceeded
 		}
@@ -224,22 +253,57 @@ func (e *Engine) CollectSnapshot(ctx context.Context) (*PublishedSnapshot, error
 	e.inFlightWG.Add(1)
 	e.mu.Unlock()
 
-	go e.runFlight(f, acqTimeout)
+	go e.runFlight(f)
 
 	return e.waitForFlight(ctx, f)
 }
 
-func (e *Engine) runFlight(f *scrapeFlight, acqTimeout time.Duration) {
+func (e *Engine) runFlight(f *scrapeFlight) {
 	defer e.inFlightWG.Done()
 
-	acqCtx, cancel := context.WithTimeout(e.rootCtx, acqTimeout)
+	e.mu.Lock()
+	grace := e.stallGrace
+	e.mu.Unlock()
+	if grace <= 0 {
+		grace = defaultStallGrace
+	}
+
+	// Single zero-overhead per-flight watchdog: fires ONLY if this native flight remains
+	// wedged past f.deadline + grace, enabling automatic LaunchAgent KeepAlive recovery
+	// without overlapping native calls or concurrent Close().
+	waitUntilFatal := time.Until(f.deadline) + grace
+	if waitUntilFatal < time.Millisecond {
+		waitUntilFatal = time.Millisecond
+	}
+	stallTimer := time.AfterFunc(waitUntilFatal, func() {
+		e.mu.Lock()
+		stillWedged := e.activeFlight == f && !e.closing && !time.Now().Before(f.deadline)
+		e.mu.Unlock()
+		if stillWedged {
+			e.logger.Error("native hardware acquisition permanently stalled; triggering bounded exit for supervisor restart",
+				"deadline", f.deadline, "grace", grace)
+			e.fatalStallOnce.Do(func() {
+				close(e.fatalStallCh)
+			})
+		}
+	})
+	defer stallTimer.Stop()
+
+	acqCtx, cancel := context.WithDeadline(e.rootCtx, f.deadline)
 	defer cancel()
 
 	snap := e.runAll(acqCtx)
 
 	e.mu.Lock()
-	if err := acqCtx.Err(); err != nil {
-		// Never publish or cache canceled or timed-out partial generations.
+	err := acqCtx.Err()
+	if err == nil && !time.Now().Before(f.deadline) {
+		err = context.DeadlineExceeded
+	}
+	if err != nil || e.closing {
+		// Never publish or cache canceled, shutting-down, or past-deadline generations.
+		if err == nil {
+			err = context.Canceled
+		}
 		f.err = err
 		if e.activeFlight == f {
 			e.activeFlight = nil
@@ -261,10 +325,8 @@ func (e *Engine) runFlight(f *scrapeFlight, acqTimeout time.Duration) {
 		ScrapesTotal: e.scrapesTotal,
 		Generation:   e.generation,
 	}
-	if !e.closing {
-		e.cached = pub
-		e.cachedAt = time.Now()
-	}
+	e.cached = pub
+	e.cachedAt = time.Now()
 	f.pub = pub
 	if e.activeFlight == f {
 		e.activeFlight = nil
@@ -310,7 +372,9 @@ func (e *Engine) runAll(ctx context.Context) *model.Snapshot {
 		case "storage":
 			truncated = partials[idx].StorageTrunc
 		case "ioreport":
-			truncated = partials[idx].IOReport.OverflowCount > 0
+			truncated = partials[idx].IOReport.OverflowCount > 0 ||
+				partials[idx].IOReport.OverflowSaturated ||
+				partials[idx].IOReport.ResetOverflow
 		}
 
 		st := model.CollectorStats{

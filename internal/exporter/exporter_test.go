@@ -3,6 +3,7 @@ package exporter
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -432,6 +433,287 @@ func TestStuckNativeFlightRejectsPostDeadlineWaitersAndRecovers(t *testing.T) {
 	}
 }
 
+// TestServeSelfExitsOnPermanentNativeStallWithoutConcurrentClose verifies P1 R03:
+// when a native collector blocks permanently (never unblocked until cleanup), Serve automatically
+// returns ErrNativeStall after deadline + stallGrace so LaunchAgent KeepAlive restarts the process,
+// WITHOUT calling Closer.Close() concurrently or re-entering the stuck collector.
+func TestServeSelfExitsOnPermanentNativeStallWithoutConcurrentClose(t *testing.T) {
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+
+	col := &closableCollector{
+		name:      "smc",
+		started:   make(chan struct{}),
+		unblock:   unblock,
+		ignoreCtx: true,
+	}
+	eng := NewEngine([]model.Collector{col}, 0, nil)
+	eng.SetAcquireTimeout(25 * time.Millisecond)
+	eng.SetStallGrace(50 * time.Millisecond)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	addr := ln.Addr().String()
+
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- serveWithListener(context.Background(), ln, eng, ServerConfig{
+			MetricsPath:  "/metrics",
+			MetricsMode:  MetricsModeV2,
+			CloseTimeout: 30 * time.Millisecond,
+		})
+	}()
+
+	// Trigger scrape that stalls permanently inside col.Collect.
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + addr + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("stalled /metrics returned %d, want 500", resp.StatusCode)
+	}
+
+	// /healthz returns 503 STALLED while wedged.
+	hResp, err := client.Get("http://" + addr + "/healthz")
+	if err == nil {
+		_ = hResp.Body.Close()
+		if hResp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("stalled /healthz returned %d, want 503", hResp.StatusCode)
+		}
+	}
+
+	// WITHOUT ever unblocking col, Serve MUST exit with ErrNativeStall for LaunchAgent KeepAlive restart!
+	select {
+	case sErr := <-serveErrCh:
+		if !errors.Is(sErr, ErrNativeStall) {
+			t.Fatalf("R03 violation: Serve returned %v, want ErrNativeStall", sErr)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("R03 violation: Serve stayed hung indefinitely on permanent native stall")
+	}
+
+	// Verify zero concurrent Close() and zero re-entry while the stuck native call is still blocked.
+	if col.closedCount.Load() != 0 || col.closeWhile.Load() {
+		t.Fatalf("R03 violation: Close() raced blocked native call: closed=%d closeWhile=%v",
+			col.closedCount.Load(), col.closeWhile.Load())
+	}
+	if col.inFlight.Load() != 1 {
+		t.Fatalf("expected exactly 1 wedged native call (no overlap/re-entry), got %d", col.inFlight.Load())
+	}
+}
+
+// TestExpiredFlightUnderLockContentionNeverPublishesToCache verifies P2 R03b:
+//  1. lock contention before flight creation anchors a single shared deadline inside the lock
+//     (caller and worker never desync);
+//  2. a flight that completes past f.deadline NEVER publishes or caches its stale generation.
+func TestExpiredFlightUnderLockContentionNeverPublishesToCache(t *testing.T) {
+	// 1. Lock contention: fast collector succeeds cleanly because deadline is set inside lock.
+	fastCol := &fakeCollector{
+		name: "smc",
+		fn: func(_ context.Context, snap *model.Snapshot) (uint64, error) {
+			snap.Readings = append(snap.Readings, model.Reading{
+				Category: model.CategoryTemperature, Source: "smc", Group: "cpu",
+				Sensor: "cpu_tp_tp01", Key: "Tp01", Value: 50.0, Unit: model.UnitCelsius,
+			})
+			return 0, nil
+		},
+	}
+	engSync := NewEngine([]model.Collector{fastCol}, time.Minute, nil)
+	engSync.SetAcquireTimeout(25 * time.Millisecond)
+	defer engSync.Close()
+
+	engSync.mu.Lock()
+	syncErrCh := make(chan error, 1)
+	go func() {
+		_, err := engSync.CollectSnapshot(context.Background())
+		syncErrCh <- err
+	}()
+	time.Sleep(45 * time.Millisecond)
+	engSync.mu.Unlock()
+	if err := <-syncErrCh; err != nil {
+		t.Fatalf("R03b violation: lock contention desynced caller vs worker deadline: %v", err)
+	}
+
+	// 2. Slow collector ignoring ctx.Done and finishing AFTER f.deadline:
+	// caller gets DeadlineExceeded AND runFlight MUST NOT publish or populate cache!
+	finished := make(chan struct{})
+	slowCol := &fakeCollector{
+		name: "smc",
+		fn: func(_ context.Context, snap *model.Snapshot) (uint64, error) {
+			defer close(finished)
+			time.Sleep(50 * time.Millisecond)
+			snap.Readings = append(snap.Readings, model.Reading{
+				Category: model.CategoryTemperature, Source: "smc", Group: "cpu",
+				Sensor: "cpu_tp_tp01", Key: "Tp01", Value: 50.0, Unit: model.UnitCelsius,
+			})
+			return 0, nil
+		},
+	}
+	engSlow := NewEngine([]model.Collector{slowCol}, time.Minute, nil)
+	engSlow.SetAcquireTimeout(20 * time.Millisecond)
+	defer engSlow.Close()
+
+	if _, err := engSlow.CollectSnapshot(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("R03b violation: expected DeadlineExceeded, got %v", err)
+	}
+	<-finished
+	// Allow runFlight to release activeFlight after finishing its 50ms call.
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		engSlow.mu.Lock()
+		active := engSlow.activeFlight
+		engSlow.mu.Unlock()
+		if active == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	engSlow.mu.Lock()
+	cached := engSlow.cached
+	gen := engSlow.generation
+	engSlow.mu.Unlock()
+	if cached != nil || gen != 0 {
+		t.Fatalf("R03b violation: expired flight published into cache (gen=%d cached=%v)", gen, cached != nil)
+	}
+}
+
+// TestLegacyBatteryTemperatureV1OverrideContract verifies P2 R04:
+// exact v1.1.1 TB0T/TB1T/TB2T sequential+override indexing across all three availability cases.
+func TestLegacyBatteryTemperatureV1OverrideContract(t *testing.T) {
+	cases := []struct {
+		name      string
+		readings  []model.Reading
+		wantLines []string
+		forbid    []string
+	}{
+		{
+			name: "only_TB0T",
+			readings: []model.Reading{
+				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb0t", Key: "TB0T", Value: 34.0, Unit: model.UnitCelsius, LegacyID: "Battery"},
+			},
+			wantLines: []string{`sensor_battery_celsius{index="1"} 34`},
+			forbid:    []string{"sensor_temperature_battery_celsius", `index="2"`, `index="3"`},
+		},
+		{
+			name: "TB0T_and_TB1T_missing_TB2T",
+			readings: []model.Reading{
+				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb0t", Key: "TB0T", Value: 34.0, Unit: model.UnitCelsius, LegacyID: "Battery"},
+				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb1t", Key: "TB1T", Value: 35.0, Unit: model.UnitCelsius, LegacyID: "Battery 1"},
+			},
+			wantLines: []string{
+				`sensor_battery_celsius{index="1"} 35`,
+				`sensor_battery_celsius{index="2"} 35`,
+			},
+			forbid: []string{"sensor_temperature_battery_celsius", `index="3"`},
+		},
+		{
+			name: "all_three_TB0T_TB1T_TB2T",
+			readings: []model.Reading{
+				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb0t", Key: "TB0T", Value: 34.0, Unit: model.UnitCelsius, LegacyID: "Battery"},
+				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb1t", Key: "TB1T", Value: 35.0, Unit: model.UnitCelsius, LegacyID: "Battery 1"},
+				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb2t", Key: "TB2T", Value: 36.0, Unit: model.UnitCelsius, LegacyID: "Battery 2"},
+			},
+			wantLines: []string{
+				`sensor_battery_celsius{index="1"} 35`,
+				`sensor_battery_celsius{index="2"} 36`,
+				`sensor_battery_celsius{index="3"} 36`,
+			},
+			forbid: []string{"sensor_temperature_battery_celsius"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeCollector{
+				name: "smc",
+				fn: func(_ context.Context, snap *model.Snapshot) (uint64, error) {
+					snap.Readings = append(snap.Readings, tc.readings...)
+					return 0, nil
+				},
+			}
+			eng := NewEngine([]model.Collector{fc}, 0, nil)
+			defer eng.Close()
+			h, _, err := NewHTTPHandler(eng, ServerConfig{MetricsPath: "/metrics", MetricsMode: MetricsModeLegacy})
+			if err != nil {
+				t.Fatalf("NewHTTPHandler: %v", err)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /metrics returned %d, want 200", rec.Code)
+			}
+			body := rec.Body.String()
+			for _, w := range tc.wantLines {
+				if !strings.Contains(body, w) {
+					t.Errorf("R04 violation: missing %q in legacy output:\n%s", w, body)
+				}
+			}
+			for _, f := range tc.forbid {
+				if strings.Contains(body, f) {
+					t.Errorf("R04 violation: forbidden %q present in legacy output:\n%s", f, body)
+				}
+			}
+		})
+	}
+}
+
+// TestV2IOReport64BitIDNoMixAndResetOverflowTruncated verifies P2 R15 and P3 R13b/R14 at HTTP layer.
+func TestV2IOReport64BitIDNoMixAndResetOverflowTruncated(t *testing.T) {
+	fc := &fakeCollector{
+		name: "ioreport",
+		fn: func(_ context.Context, snap *model.Snapshot) (uint64, error) {
+			snap.IOReport = model.IOReportData{
+				Available:         true,
+				ResetOverflow:     true,
+				OverflowCount:     0,
+				OverflowSaturated: false,
+				Energy: []model.IOReportEnergyChannel{
+					// Distinct 64-bit IDs sharing low 32 bits (eb37204c): MUST NOT collide or mix!
+					{Subsystem: "gpu", Channel: "gpu_energy", ChannelID: "651b7cdeeb37204c", EnergyJoules: 90227, HasPower: false, Active: true},
+					{Subsystem: "gpu", Channel: "gpu_energy", ChannelID: "87b6c819eb37204c", EnergyJoules: 154693, PowerWatts: 2, HasPower: true, Active: true},
+					// Synthetic duplicate channel_id: second entry must NOT attach its power to first entry!
+					{Subsystem: "cpu", Channel: "cpu_energy", ChannelID: "1111111111111111", EnergyJoules: 100, HasPower: false, Active: true},
+					{Subsystem: "cpu", Channel: "cpu_energy", ChannelID: "1111111111111111", EnergyJoules: 200, PowerWatts: 99, HasPower: true, Active: true},
+				},
+			}
+			return 0, nil
+		},
+	}
+	eng := NewEngine([]model.Collector{fc}, 0, nil)
+	defer eng.Close()
+	h, _, err := NewHTTPHandler(eng, ServerConfig{MetricsPath: "/metrics", MetricsMode: MetricsModeV2})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics returned %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`macos_ioreport_energy_joules_total{channel="gpu_energy",channel_id="651b7cdeeb37204c",subsystem="gpu"} 90227`,
+		`macos_ioreport_energy_joules_total{channel="gpu_energy",channel_id="87b6c819eb37204c",subsystem="gpu"} 154693`,
+		`macos_ioreport_power_watts{channel="gpu_energy",channel_id="87b6c819eb37204c",subsystem="gpu"} 2`,
+		`macos_sensor_exporter_collector_truncated{collector="ioreport"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("R15/R13b violation: missing %q in v2 output:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `macos_ioreport_power_watts{channel="gpu_energy",channel_id="651b7cdeeb37204c"`) {
+		t.Errorf("R15 violation: power leaked onto channel 651b7cdeeb37204c:\n%s", body)
+	}
+	if strings.Contains(body, `macos_ioreport_power_watts{channel="cpu_energy",channel_id="1111111111111111"`) {
+		t.Errorf("R15 violation: duplicate entry leaked power (99W) onto first cpu_energy entry:\n%s", body)
+	}
+}
+
 func TestCanceledWaiterDoesNotAbortSharedFlight(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -648,7 +930,8 @@ func TestValidateMetricsPathStrictRoutingAndHTTP500OnError(t *testing.T) {
 		t.Fatalf("R07 violation: failed hardware acquisition with GoStats returned HTTP %d, want 500", rec500.Code)
 	}
 
-	// R07: All-collectors-failed legacy gather MUST return HTTP 500 (not empty 200), with and without Go stats.
+	// R07: Legacy gather MUST return HTTP 500 when hardware collector fails and 0 legacy metrics
+	// are emitted, EVEN when default `self` collector succeeds and with/without Go stats!
 	for _, goStats := range []bool{false, true} {
 		failingCol := &fakeCollector{
 			name: "smc",
@@ -656,7 +939,7 @@ func TestValidateMetricsPathStrictRoutingAndHTTP500OnError(t *testing.T) {
 				return 0, errors.New("smc read failed")
 			},
 		}
-		engFail := NewEngine([]model.Collector{failingCol}, 0, nil)
+		engFail := NewEngine([]model.Collector{failingCol, selfobs.NewCollector()}, 0, nil)
 		hFail, _, err := NewHTTPHandler(engFail, ServerConfig{
 			MetricsPath:    "/metrics",
 			MetricsMode:    MetricsModeLegacy,
@@ -669,8 +952,35 @@ func TestValidateMetricsPathStrictRoutingAndHTTP500OnError(t *testing.T) {
 		hFail.ServeHTTP(recFail, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 		engFail.Close()
 		if recFail.Code != http.StatusInternalServerError {
-			t.Fatalf("R07 violation: all-failed legacy gather (goStats=%v) returned HTTP %d, want 500", goStats, recFail.Code)
+			t.Fatalf("R07 violation: failed SMC + succeeding self in legacy mode (goStats=%v) returned HTTP %d, want 500", goStats, recFail.Code)
 		}
+	}
+
+	// R07 partial result preservation: if SMC emits readings while HID fails, legacy still serves HTTP 200 with SMC metrics.
+	okSMC := &fakeCollector{
+		name: "smc",
+		fn: func(_ context.Context, snap *model.Snapshot) (uint64, error) {
+			snap.Readings = append(snap.Readings, model.Reading{
+				Category: model.CategoryTemperature, Source: "smc", Group: "ambient",
+				Sensor: "airflow_left", Key: "TaLP", Value: 30.0, Unit: model.UnitCelsius, LegacyID: "Airflow Left",
+			})
+			return 0, nil
+		},
+	}
+	failHID := &fakeCollector{
+		name: "hid",
+		fn:   func(_ context.Context, _ *model.Snapshot) (uint64, error) { return 0, errors.New("hid failed") },
+	}
+	engPartial := NewEngine([]model.Collector{okSMC, failHID, selfobs.NewCollector()}, 0, nil)
+	hPartial, _, err := NewHTTPHandler(engPartial, ServerConfig{MetricsPath: "/metrics", MetricsMode: MetricsModeLegacy})
+	if err != nil {
+		t.Fatalf("NewHTTPHandler partial legacy failed: %v", err)
+	}
+	recPartial := httptest.NewRecorder()
+	hPartial.ServeHTTP(recPartial, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	engPartial.Close()
+	if recPartial.Code != http.StatusOK || !strings.Contains(recPartial.Body.String(), "sensor_temperature_airflow_left_celsius 30") {
+		t.Fatalf("R07 partial legacy output lost: code=%d body=%s", recPartial.Code, recPartial.Body.String())
 	}
 }
 
@@ -861,6 +1171,9 @@ func TestRepeatedMultiScrapeInProcess(t *testing.T) {
 		}
 		if isAS && hidReadings == 0 {
 			t.Fatalf("iteration %d produced 0 HID readings on Apple Silicon", i)
+		}
+		if isAS && (!pub.Snapshot.IOReport.Available || len(pub.Snapshot.IOReport.Energy) == 0) {
+			t.Fatalf("iteration %d produced no live IOReport energy observations on Apple Silicon", i)
 		}
 	}
 }

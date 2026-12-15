@@ -10,8 +10,8 @@ import (
 )
 
 // TestCLTMStateClassificationStrict verifies R01:
-// known non-clamp states -> 0, verified clamp states (P1..P31, L1..L31, CLTM1..CLTM31) -> 1,
-// unknown/unbounded labels (P999, L100, CLTM-100, UNKNOWN) -> -1 (suppresses entire CLTM sample).
+// known non-clamp states -> 0, verified canonical clamp states (P1..P31, L1..L31, CLTM1..CLTM31) -> 1,
+// unknown, leading-zero (P01, CLTM_0002), or embedded-NUL labels ("P1\x00x") -> -1.
 func TestCLTMStateClassificationStrict(t *testing.T) {
 	for _, nonClamp := range []string{"OFF", "NO_CLTM", "no_cltm", "NONE", "NOMINAL", "IDLE", "UNTHROTTLED"} {
 		if got := classifyCLTMState(nonClamp); got != 0 {
@@ -23,108 +23,220 @@ func TestCLTMStateClassificationStrict(t *testing.T) {
 			t.Errorf("classifyCLTMState(%q) = %d, want 1 (verified clamp)", clamp, got)
 		}
 	}
-	for _, unknown := range []string{"", "P0", "P32", "P999", "L0", "L100", "CLTM-100", "CLTM0", "CLTM32", "UNKNOWN", "FOO"} {
+	for _, unknown := range []string{
+		"", "P0", "P01", "P001", "P32", "P999",
+		"L0", "L01", "L100",
+		"CLTM-100", "CLTM0", "CLTM01", "CLTM_0002", "CLTM32",
+		"UNKNOWN", "FOO",
+	} {
 		if got := classifyCLTMState(unknown); got != -1 {
-			t.Errorf("classifyCLTMState(%q) = %d, want -1 (unknown layout)", unknown, got)
+			t.Errorf("classifyCLTMState(%q) = %d, want -1 (unknown/non-canonical layout)", unknown, got)
 		}
+	}
+	if got := classifyCLTMBytes([]byte("P1\x00x")); got != -1 {
+		t.Errorf("R01 violation: embedded NUL bytes %q classified as %d, want -1", "P1\\x00x", got)
+	}
+	if got := classifyCLTMBytes([]byte("P15")); got != 1 {
+		t.Errorf("classifyCLTMBytes(\"P15\") = %d, want 1", got)
 	}
 }
 
-// TestIOReportMissingGroupRetryDoesNotStarve verifies R12:
-// frequent 5s scrapes must NOT push nextMissingTryAt forward when no init attempt was made.
-func TestIOReportMissingGroupRetryDoesNotStarve(t *testing.T) {
+// TestCLTMIntervalStateMachine verifies R01 interval delta transitions, layout resets, missing samples, and recovery.
+func TestCLTMIntervalStateMachine(t *testing.T) {
 	col := NewCollector()
 	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 
-	// Initial open succeeded on GPU only (energy missing, attemptedInit=true) -> due at t0+15s.
+	// 1. Baseline observation: HasCLTM=true, HasCLTMInterval=false (no prior sample).
+	d1 := col.processSampleLocked(t0, nil, nil, false, rawThrottleSample{
+		hasCLTM: true, cltmStatesCount: 17, cltmClampStates: 15, cltmLayoutHash: 0xabc1, cltmThrottledTicks: 100,
+	}, 0, false)
+	if !d1.Throttle.HasCLTM || d1.Throttle.HasCLTMInterval {
+		t.Fatalf("baseline CLTM should not emit interval yet: %+v", d1.Throttle)
+	}
+
+	// 2. Unchanged ticks on same layout -> HasCLTMInterval=true, Active=false.
+	d2 := col.processSampleLocked(t0.Add(5*time.Second), nil, nil, false, rawThrottleSample{
+		hasCLTM: true, cltmStatesCount: 17, cltmClampStates: 15, cltmLayoutHash: 0xabc1, cltmThrottledTicks: 100,
+	}, 0, false)
+	if !d2.Throttle.HasCLTMInterval || d2.Throttle.CLTMIntervalActive {
+		t.Fatalf("unchanged CLTM ticks should report interval inactive: %+v", d2.Throttle)
+	}
+
+	// 3. Increased ticks on same layout -> HasCLTMInterval=true, Active=true.
+	d3 := col.processSampleLocked(t0.Add(10*time.Second), nil, nil, false, rawThrottleSample{
+		hasCLTM: true, cltmStatesCount: 17, cltmClampStates: 15, cltmLayoutHash: 0xabc1, cltmThrottledTicks: 250,
+	}, 0, false)
+	if !d3.Throttle.HasCLTMInterval || !d3.Throttle.CLTMIntervalActive {
+		t.Fatalf("increased CLTM ticks should report interval active: %+v", d3.Throttle)
+	}
+
+	// 4. Layout hash change resets baseline -> HasCLTMInterval=false.
+	d4 := col.processSampleLocked(t0.Add(15*time.Second), nil, nil, false, rawThrottleSample{
+		hasCLTM: true, cltmStatesCount: 18, cltmClampStates: 16, cltmLayoutHash: 0xdef2, cltmThrottledTicks: 300,
+	}, 0, false)
+	if d4.Throttle.HasCLTMInterval {
+		t.Fatalf("layout change must suppress interval: %+v", d4.Throttle)
+	}
+
+	// 5. Missing CLTM clears baseline; next valid sample re-establishes baseline and subsequent sample recovers.
+	d5 := col.processSampleLocked(t0.Add(20*time.Second), nil, nil, false, rawThrottleSample{hasCLTM: false}, 0, false)
+	if d5.Throttle.HasCLTM || d5.Throttle.HasCLTMInterval {
+		t.Fatalf("missing CLTM must clear throttle interval: %+v", d5.Throttle)
+	}
+	d6 := col.processSampleLocked(t0.Add(25*time.Second), nil, nil, false, rawThrottleSample{
+		hasCLTM: true, cltmStatesCount: 17, cltmClampStates: 15, cltmLayoutHash: 0xabc1, cltmThrottledTicks: 500,
+	}, 0, false)
+	if d6.Throttle.HasCLTMInterval {
+		t.Fatalf("first CLTM sample after gap must re-establish baseline: %+v", d6.Throttle)
+	}
+	d7 := col.processSampleLocked(t0.Add(30*time.Second), nil, nil, false, rawThrottleSample{
+		hasCLTM: true, cltmStatesCount: 17, cltmClampStates: 15, cltmLayoutHash: 0xabc1, cltmThrottledTicks: 520,
+	}, 0, false)
+	if !d7.Throttle.HasCLTMInterval || !d7.Throttle.CLTMIntervalActive {
+		t.Fatalf("second CLTM sample after recovery must report active interval: %+v", d7.Throttle)
+	}
+}
+
+// TestIOReportMissingGroupRetryAndBoundedReopenBackoff verifies R12:
+// 1) frequent 5s scrapes never starve missing-group retry;
+// 2) persistent empty subscriptions enforce bounded reopen backoff rather than reopening every 2 scrapes.
+func TestIOReportMissingGroupRetryAndBoundedReopenBackoff(t *testing.T) {
+	col := NewCollector()
+	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	// Missing-group non-starvation.
 	col.updateMissingRetryScheduleLocked(t0, true, true)
 	due := col.nextMissingTryAt
 	if !due.Equal(t0.Add(15 * time.Second)) {
 		t.Fatalf("expected initial retry due at t0+15s, got %v", due.Sub(t0))
 	}
-
-	// Simulate 5s scrapes at t0+5s and t0+10s with NO init attempt -> due time MUST NOT slip!
 	col.updateMissingRetryScheduleLocked(t0.Add(5*time.Second), true, false)
 	col.updateMissingRetryScheduleLocked(t0.Add(10*time.Second), true, false)
 	if !col.nextMissingTryAt.Equal(due) {
 		t.Fatalf("R12 retry starvation: 5s scrapes pushed nextMissingTryAt from %v to %v", due, col.nextMissingTryAt)
 	}
-
-	// At t0+15s retry fires and still fails -> backoff advances to 30s (t0+45s).
 	col.updateMissingRetryScheduleLocked(t0.Add(15*time.Second), true, true)
 	if !col.nextMissingTryAt.Equal(t0.Add(45 * time.Second)) {
 		t.Fatalf("expected second backoff due at t0+45s, got %v", col.nextMissingTryAt.Sub(t0))
 	}
-
-	// Once recovered -> backoff resets completely.
 	col.updateMissingRetryScheduleLocked(t0.Add(45*time.Second), false, true)
 	if !col.nextMissingTryAt.IsZero() || col.missingBackoff != 0 {
 		t.Fatalf("expected cleared retry state after recovery")
 	}
+
+	// Persistent empty subscriptions enforce bounded reopen backoff (15s -> 30s).
+	energyReopens, gpuReopens := 0, 0
+	reopenE := func() { energyReopens++ }
+	reopenG := func() { gpuReopens++ }
+
+	col.evaluateGroupHealthLocked(t0, true, false, true, false, reopenE, reopenG)
+	if energyReopens != 0 || gpuReopens != 0 {
+		t.Fatalf("1st empty sample must not reopen immediately")
+	}
+	col.evaluateGroupHealthLocked(t0.Add(2*time.Second), true, false, true, false, reopenE, reopenG)
+	if energyReopens != 1 || gpuReopens != 1 {
+		t.Fatalf("2nd empty sample should trigger first reopen, got e=%d g=%d", energyReopens, gpuReopens)
+	}
+	// Further empty scrapes within the 15s reopen backoff must NOT reopen again!
+	col.evaluateGroupHealthLocked(t0.Add(5*time.Second), true, false, true, false, reopenE, reopenG)
+	col.evaluateGroupHealthLocked(t0.Add(10*time.Second), true, false, true, false, reopenE, reopenG)
+	if energyReopens != 1 || gpuReopens != 1 {
+		t.Fatalf("R12 violation: empty scrapes inside reopen backoff triggered extra reopens e=%d g=%d", energyReopens, gpuReopens)
+	}
+	// Once 15s backoff elapses (t0+18s), next reopen runs and backoff doubles to 30s.
+	col.evaluateGroupHealthLocked(t0.Add(18*time.Second), true, false, true, false, reopenE, reopenG)
+	if energyReopens != 2 || gpuReopens != 2 {
+		t.Fatalf("expected second reopen after 15s backoff, got e=%d g=%d", energyReopens, gpuReopens)
+	}
+	// Recovery resets reopen backoff cleanly.
+	col.evaluateGroupHealthLocked(t0.Add(20*time.Second), true, true, true, true, reopenE, reopenG)
+	if col.energyReopenBackoff != 0 || col.gpuReopenBackoff != 0 {
+		t.Fatalf("expected reopen backoff cleared after usable observations")
+	}
 }
 
-// TestIOReportCBudgetUniqueOverflowAndPerFamilyCap verifies R14:
-// duplicate rejected records count once, and 64 distinct CPU Energy IDs cannot displace GPU Energy.
-func TestIOReportCBudgetUniqueOverflowAndPerFamilyCap(t *testing.T) {
-	items := make([]rawBudgetItem, 0, 600)
-	// Fill all 448 non-aggregate detail slots.
-	for i := range 448 {
-		items = append(items, rawBudgetItem{driverID: 1, channelID: uint64(1000 + i), subgroup: "CPU", channel: fmt.Sprintf("ECORE%d", i), unit: "mJ", raw: 100})
-	}
-	// Send 10 copies of the same rejected detail channel -> MUST count as 1 unique overflow, not 10!
-	for range 10 {
-		items = append(items, rawBudgetItem{driverID: 1, channelID: 99999, subgroup: "CPU", channel: "ECORE_EXTRA", unit: "mJ", raw: 100})
-	}
-	// Send 64 distinct CPU Energy IDs -> capped to MSE_MAX_AGG_PER_FAMILY (4), cannot exhaust GPU Energy slots!
+// TestIOReportCBudgetStrictPerFamilyCapAndOverflowSaturation verifies R14:
+// 1) 64 distinct CPU Energy IDs arriving FIRST are still capped strictly at 4 (cannot spill into detail slots);
+// 2) once the 512-entry rejection dedup table saturates, overflow stops incrementing and sets overflowSaturated=true.
+func TestIOReportCBudgetStrictPerFamilyCapAndOverflowSaturation(t *testing.T) {
+	// 1. Order-independent strict per-family aggregate cap (aggregates arrive FIRST).
+	itemsFirst := make([]rawBudgetItem, 0, 520)
 	for i := range 64 {
-		items = append(items, rawBudgetItem{driverID: 2, channelID: uint64(5000 + i), subgroup: "CPU", channel: "CPU Energy", unit: "mJ", raw: 500})
+		itemsFirst = append(itemsFirst, rawBudgetItem{driverID: 2, channelID: uint64(5000 + i), subgroup: "CPU", channel: "CPU Energy", unit: "mJ", raw: 500})
 	}
-	// GPU Energy arrives LAST -> MUST still be retained!
-	items = append(items, rawBudgetItem{driverID: 3, channelID: 8888, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", raw: 987654321})
+	for i := range 448 {
+		itemsFirst = append(itemsFirst, rawBudgetItem{driverID: 1, channelID: uint64(1000 + i), subgroup: "CPU", channel: fmt.Sprintf("ECORE%d", i), unit: "mJ", raw: 100})
+	}
+	itemsFirst = append(itemsFirst, rawBudgetItem{driverID: 3, channelID: 8888, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", raw: 987654321})
 
-	channels, _, _, overflow := replayCBudget(items)
-	// Expected unique evictions: 1 (ECORE_EXTRA) + 60 (64 - 4 CPU Energy) = 61!
-	if overflow != 61 {
-		t.Fatalf("R14 violation: expected 61 unique evictions (1 dup-collapsed detail + 60 excess CPU Energy), got %d", overflow)
-	}
-	foundGPU := false
+	channels, _, _, _, overflow, sat := replayCBudget(itemsFirst)
+	cpuEnergyCount, foundGPU := 0, false
 	for _, ch := range channels {
+		if ch == "CPU Energy" {
+			cpuEnergyCount++
+		}
 		if ch == "GPU Energy" {
 			foundGPU = true
-			break
 		}
 	}
-	if !foundGPU {
-		t.Fatalf("R14 violation: GPU Energy was displaced by 64 distinct CPU Energy IDs")
+	if cpuEnergyCount != 4 {
+		t.Fatalf("R14 violation: 64 CPU Energy arriving first retained %d slots, want strictly 4", cpuEnergyCount)
+	}
+	if !foundGPU || len(channels) != 4+448+1 {
+		t.Fatalf("R14 violation: expected 453 retained channels including GPU Energy, got len=%d foundGPU=%v", len(channels), foundGPU)
+	}
+	if overflow != 60 || sat {
+		t.Fatalf("R14 violation: expected 60 unique CPU Energy evictions and saturated=false, got overflow=%d sat=%v", overflow, sat)
+	}
+
+	// 2. Overflow dedup saturation: 448 detail + 513 distinct rejected + 9 repeats of the 513th
+	// MUST report exact lower bound 512 + overflowSaturated=true (never inflate to 522!).
+	satItems := make([]rawBudgetItem, 0, 1000)
+	for i := range 448 {
+		satItems = append(satItems, rawBudgetItem{driverID: 1, channelID: uint64(1000 + i), subgroup: "CPU", channel: fmt.Sprintf("D%d", i), unit: "mJ", raw: 100})
+	}
+	for i := range 513 {
+		satItems = append(satItems, rawBudgetItem{driverID: 9, channelID: uint64(20000 + i), subgroup: "CPU", channel: fmt.Sprintf("OVF%d", i), unit: "mJ", raw: 100})
+	}
+	for range 9 {
+		satItems = append(satItems, rawBudgetItem{driverID: 9, channelID: 20512, subgroup: "CPU", channel: "OVF512", unit: "mJ", raw: 100})
+	}
+	_, _, _, _, satOvf, isSat := replayCBudget(satItems)
+	if satOvf != 512 || !isSat {
+		t.Fatalf("R14 saturation violation: expected exact lower bound 512 and overflowSaturated=true, got overflow=%d sat=%v", satOvf, isSat)
 	}
 }
 
-// TestIOReportResetOverflowInvalidatesBaselinesAndDeterministicIDs verifies R13 and R15.
-func TestIOReportResetOverflowInvalidatesBaselinesAndDeterministicIDs(t *testing.T) {
+// TestIOReportResetOverflow64BitIDsAndAnonymousAmbiguity verifies R13, R13b, and R15.
+func TestIOReportResetOverflow64BitIDsAndAnonymousAmbiguity(t *testing.T) {
 	// 1. Trigger reset overflow (>512 unique zero channels) in C helper.
 	zeroItems := make([]rawBudgetItem, 0, 520)
 	for i := range 520 {
 		zeroItems = append(zeroItems, rawBudgetItem{driverID: 1, channelID: uint64(i + 1), subgroup: "CPU", channel: fmt.Sprintf("Z%d", i), unit: "mJ", raw: 0})
 	}
-	_, resets, resetOvf, _ := replayCBudget(zeroItems)
+	_, _, resets, resetOvf, _, _ := replayCBudget(zeroItems)
 	if !resetOvf || len(resets) != 512 {
 		t.Fatalf("R13 violation: expected resetOverflow=true and 512 resets, got ovf=%v len=%d", resetOvf, len(resets))
 	}
 
-	// 2. When resetOverflow=true at t=1s, GPU Energy (10 J -> resetOverflow -> 30 J) MUST NOT emit 10 W!
+	// 2. When resetOverflow=true at t=1s, ResetOverflow is surfaced in model (R13b) and GPU Energy
+	// (10 J -> resetOverflow -> 30 J) MUST NOT emit 10 W (R13).
 	col := NewCollector()
 	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	gpuHash := channelHashGo(2, 10, "GPU", "GPU Energy", "nJ")
 
 	_ = col.processSampleLocked(t0, []rawEnergySample{
 		{driverID: 2, channelID: 10, idHash: gpuHash, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 10.0},
-	}, nil, false, rawThrottleSample{}, 0)
+	}, nil, false, rawThrottleSample{}, 0, false)
 
-	_ = col.processSampleLocked(t0.Add(1*time.Second), nil, resets, true, rawThrottleSample{}, 0)
+	dReset := col.processSampleLocked(t0.Add(1*time.Second), nil, resets, true, rawThrottleSample{}, 0, false)
+	if !dReset.ResetOverflow || !dReset.Available {
+		t.Fatalf("R13b violation: resetOverflow must surface on IOReportData, got %+v", dReset)
+	}
 
 	d2 := col.processSampleLocked(t0.Add(2*time.Second), []rawEnergySample{
 		{driverID: 2, channelID: 10, idHash: gpuHash, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 30.0},
-	}, nil, false, rawThrottleSample{}, 0)
+	}, nil, false, rawThrottleSample{}, 0, false)
 	if len(d2.Energy) != 1 || d2.Energy[0].HasPower {
 		t.Fatalf("R13 violation: resetOverflow must invalidate uncertain baselines (no 10W across reset), got %+v", d2.Energy)
 	}
@@ -132,28 +244,44 @@ func TestIOReportResetOverflowInvalidatesBaselinesAndDeterministicIDs(t *testing
 	// Valid next interval 30 J -> 50 J over 10s => 2.0 W.
 	d3 := col.processSampleLocked(t0.Add(12*time.Second), []rawEnergySample{
 		{driverID: 2, channelID: 10, idHash: gpuHash, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 50.0},
-	}, nil, false, rawThrottleSample{}, 0)
+	}, nil, false, rawThrottleSample{}, 0, false)
 	if !d3.Energy[0].HasPower || math.Abs(d3.Energy[0].PowerWatts-2.0) > 1e-6 {
 		t.Fatalf("expected 2.0 W over valid interval, got %+v", d3.Energy[0])
 	}
 
-	// 3. R15: Deterministic restart-safe ChannelID across fresh Collectors (no process-history drift).
-	railA := rawEnergySample{driverID: 3, channelID: 1, subgroup: "SubA", channel: "Rail-1", unit: "mJ", joules: 5.0}
-	railB := rawEnergySample{driverID: 4, channelID: 2, subgroup: "SubB", channel: "Rail 1", unit: "mJ", joules: 7.0}
-
-	c1 := NewCollector()
-	outA1 := c1.processSampleLocked(t0, []rawEnergySample{railA}, nil, false, rawThrottleSample{}, 0)
-	c2 := NewCollector() // fresh collector simulating process restart!
-	outB2 := c2.processSampleLocked(t0, []rawEnergySample{railB}, nil, false, rawThrottleSample{}, 0)
-	outA2 := c2.processSampleLocked(t0.Add(time.Second), []rawEnergySample{railA}, nil, false, rawThrottleSample{}, 0)
-
-	if outA1.Energy[0].ChannelID == "" || outB2.Energy[0].ChannelID == "" {
-		t.Fatalf("expected deterministic non-empty ChannelIDs")
+	// 3. R15: Full 64-bit (16-hex) ChannelID separates providers whose low 32 bits collide!
+	// Proven low-32 collision pair: (90227, 90326) vs (154693, 154792) on ("GPU", "GPU Energy", "nJ").
+	c64 := NewCollector()
+	out64 := c64.processSampleLocked(t0, []rawEnergySample{
+		{driverID: 90227, channelID: 90326, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 90227.0},
+		{driverID: 154693, channelID: 154792, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 154693.0},
+	}, nil, false, rawThrottleSample{}, 0, false)
+	if len(out64.Energy) != 2 {
+		t.Fatalf("R15 violation: expected 2 distinct channels, got %d", len(out64.Energy))
 	}
-	if outA1.Energy[0].ChannelID == outB2.Energy[0].ChannelID {
-		t.Fatalf("R15 violation: distinct providers collided on ChannelID %q", outA1.Energy[0].ChannelID)
+	if len(out64.Energy[0].ChannelID) != 16 || len(out64.Energy[1].ChannelID) != 16 {
+		t.Fatalf("R15 violation: expected full 16-hex 64-bit ChannelIDs, got %q and %q", out64.Energy[0].ChannelID, out64.Energy[1].ChannelID)
 	}
-	if outA1.Energy[0].ChannelID != outA2.Energy[0].ChannelID {
-		t.Fatalf("R15 violation: provider A ChannelID drifted across restart: %q vs %q", outA1.Energy[0].ChannelID, outA2.Energy[0].ChannelID)
+	if out64.Energy[0].ChannelID == out64.Energy[1].ChannelID {
+		t.Fatalf("R15 violation: 32-bit colliding pair collapsed to identical ChannelID %q", out64.Energy[0].ChannelID)
+	}
+
+	// 4. R15: Anonymous providers lacking valid source IDs (driverID==0 && channelID==0) that
+	// collide on metadata MUST be flagged ambiguous in C and suppressed in Go (never mixed).
+	anonItems := []rawBudgetItem{
+		{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", raw: 1000},
+		{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", raw: 2000},
+	}
+	_, ambFlags, _, _, _, _ := replayCBudget(anonItems)
+	if len(ambFlags) != 1 || !ambFlags[0] {
+		t.Fatalf("R15 violation: colliding anonymous providers must be flagged ambiguous in C, got %v", ambFlags)
+	}
+	cAnon := NewCollector()
+	outAnon := cAnon.processSampleLocked(t0, []rawEnergySample{
+		{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 10.0},
+		{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 20.0},
+	}, nil, false, rawThrottleSample{}, 0, false)
+	if len(outAnon.Energy) != 0 {
+		t.Fatalf("R15 violation: colliding anonymous providers must be suppressed, got %+v", outAnon.Energy)
 	}
 }

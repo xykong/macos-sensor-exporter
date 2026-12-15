@@ -181,7 +181,7 @@ type StorageDeviceInfo struct {
 type IOReportEnergyChannel struct {
 	Subsystem    string  `json:"subsystem"`    // e.g. "gpu", "cpu", "ane", "dram", "other"
 	Channel      string  `json:"channel"`      // normalized human-readable channel name
-	ChannelID    string  `json:"channelId"`    // deterministic 8-hex source identity (restart-safe)
+	ChannelID    string  `json:"channelId"`    // deterministic 16-hex 64-bit source identity (restart-safe)
 	EnergyJoules float64 `json:"energyJoules"` // cumulative joules
 	PowerWatts   float64 `json:"powerWatts"`   // derived delta watts across valid interval
 	HasPower     bool    `json:"hasPower"`
@@ -205,10 +205,12 @@ type IOReportThrottleInfo struct {
 
 // IOReportData aggregates opt-in libIOReport telemetry.
 type IOReportData struct {
-	Available     bool                    `json:"available"`
-	Energy        []IOReportEnergyChannel `json:"energy,omitempty"`
-	Throttle      IOReportThrottleInfo    `json:"throttle"`
-	OverflowCount uint64                  `json:"overflowCount,omitempty"`
+	Available         bool                    `json:"available"`
+	Energy            []IOReportEnergyChannel `json:"energy,omitempty"`
+	Throttle          IOReportThrottleInfo    `json:"throttle"`
+	OverflowCount     uint64                  `json:"overflowCount,omitempty"`
+	OverflowSaturated bool                    `json:"overflowSaturated,omitempty"`
+	ResetOverflow     bool                    `json:"resetOverflow,omitempty"`
 }
 
 // GUISessionInfo captures active macOS console GUI session status with explicit per-field validity.

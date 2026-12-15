@@ -1,11 +1,14 @@
-# Third-Party Licenses & Notices
+# Third-Party Notices and Licenses
 
-`macos-sensor-exporter` is licensed under the MIT License (`LICENSE`).
-Compiled release binaries (darwin/arm64 and darwin/amd64) link only permissive
-open-source Go modules and nested packages (MIT, BSD-3-Clause, Apache-2.0)
-with zero GPL/LGPL/AGPL dependencies.
+`macos-sensor-exporter` v2 is licensed under the MIT License (see `LICENSE`).
 
-## Compiled Dependency & License File Manifest
+This file lists and reproduces the verbatim upstream license and notice texts for
+every external Go module (including root and nested package `LICENSE`, `COPYING`,
+and `NOTICE` files) compiled into the `darwin/arm64` and `darwin/amd64` binaries.
+All dependencies are permissive (MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, or
+ISC); zero GPL/LGPL/AGPL modules exist in `go.mod` or any compiled build graph.
+
+## Compiled Dependency License & Notice Manifest
 
 | Module | Version | File | SHA256 |
 |---|---|---|---|
@@ -39,7 +42,7 @@ with zero GPL/LGPL/AGPL dependencies.
 | `golang.org/x/text` | `v0.28.0` | `LICENSE` | `911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad` |
 | `google.golang.org/protobuf` | `v1.36.8` | `LICENSE` | `4835612df0098ca95f8e7d9e3bffcb02358d435dbb38057c844c99d7f725eb20` |
 
-## Full Upstream License & Notice Texts
+## Verbatim Upstream License & Notice Texts
 
 ### `github.com/beorn7/perks` (`v1.0.1`) — `LICENSE`
 
@@ -1687,6 +1690,7 @@ limitations under the License.
 ### `go.yaml.in/yaml/v3` (`v3.0.4`) — `LICENSE`
 
 ```text
+
 This project is covered by two different licenses: MIT and Apache.
 
 #### MIT License ####

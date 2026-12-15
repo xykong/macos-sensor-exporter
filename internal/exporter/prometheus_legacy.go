@@ -32,8 +32,9 @@ func NewLegacyCollector(engine *Engine) *LegacyCollector {
 func (c *LegacyCollector) Describe(_ chan<- *prometheus.Desc) {}
 
 // Collect retrieves the shared generation snapshot and emits canonicalized legacy metrics.
-// Because legacy mode has no collector-health gauges, an all-collectors-failed snapshot
-// reports an explicit scrape error (HTTP 500 under HTTPErrorOnError) instead of an empty 200.
+// Because legacy mode has no collector-health gauges, if no usable legacy metrics are
+// emitted while any collector reported an error (even if non-legacy collectors such as
+// `self` succeeded), Collect emits an explicit InvalidMetric -> HTTP 500 under HTTPErrorOnError.
 func (c *LegacyCollector) Collect(ch chan<- prometheus.Metric) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -44,31 +45,32 @@ func (c *LegacyCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.NewInvalidMetric(desc, err)
 		return
 	}
-	if len(pub.Snapshot.Collectors) > 0 {
-		anyOK := false
+
+	emitted := emitLegacy(ch, pub.Snapshot)
+	if emitted == 0 {
+		var failed []string
 		for _, st := range pub.Snapshot.Collectors {
-			if st.Success {
-				anyOK = true
-				break
+			if !st.Success {
+				failed = append(failed, st.Name)
 			}
 		}
-		if !anyOK {
+		if len(failed) > 0 {
 			desc := prometheus.NewDesc("sensor_legacy_scrape_error", "Legacy scrape error.", nil, nil)
-			ch <- prometheus.NewInvalidMetric(desc, fmt.Errorf("all %d hardware collectors failed", len(pub.Snapshot.Collectors)))
-			return
+			ch <- prometheus.NewInvalidMetric(desc, fmt.Errorf("no legacy metrics emitted; collector failure(s): %s", strings.Join(failed, ",")))
 		}
 	}
-	emitLegacy(ch, pub.Snapshot)
 }
 
 // emitLegacy provides backward-compatible v1.x sensor_* metrics with canonicalized
 // per-family HELP strings, explicit collision resolution, and zero panics.
-func emitLegacy(ch chan<- prometheus.Metric, snap *model.Snapshot) {
+// Returns the number of valid legacy metrics emitted.
+func emitLegacy(ch chan<- prometheus.Metric, snap *model.Snapshot) int {
 	// Track label structure and canonical HELP per metric family so mixed label sets
 	// or case-divergent HELP strings (e.g. GPU Tg0C vs GPU Tg1c) never fail gather.
 	familyHasIndex := make(map[string]bool, 64)
 	familyHelp := make(map[string]string, 64)
 	emitted := make(map[string]struct{}, 256)
+	emittedCount := 0
 
 	emitOne := func(name, help, index, fallbackKey string, val float64) {
 		name = sanitizeLegacyMetricName(name)
@@ -118,16 +120,52 @@ func emitLegacy(ch chan<- prometheus.Metric, snap *model.Snapshot) {
 			constLabels["index"] = sanitizeLabel(index)
 		}
 		desc := prometheus.NewDesc(name, canonicalHelp, nil, constLabels)
-		emitSafeConstMetric(ch, desc, prometheus.GaugeValue, val)
+		if emitSafeConstMetric(ch, desc, prometheus.GaugeValue, val) {
+			emittedCount++
+		}
 	}
 
+	// Collect SMC TB0T/TB1T/TB2T battery temperature readings separately to preserve the
+	// exact v1.1.1 wildcard + explicit override index contract:
+	//   1) Readable keys in order [TB0T, TB1T, TB2T] populate 1-based indices 1, 2, 3.
+	//   2) Readable TB1T overwrites index 1; readable TB2T overwrites index 2.
+	tbVals := make(map[string]float64, 3)
+
 	for _, r := range snap.Readings {
+		if r.Source == "smc" && r.Category == model.CategoryTemperature &&
+			(r.Key == "TB0T" || r.Key == "TB1T" || r.Key == "TB2T") {
+			tbVals[r.Key] = r.Value
+			continue
+		}
 		descText := r.LegacyID
 		if descText == "" {
 			descText = r.Sensor
 		}
 		name, help, idx := legacyMetricMeta(r.Category, descText)
 		emitOne(name, help, idx, r.Key, r.Value)
+	}
+
+	if len(tbVals) > 0 {
+		seq := 0
+		batIdxVals := make(map[int]float64, 3)
+		for _, k := range []string{"TB0T", "TB1T", "TB2T"} {
+			if val, ok := tbVals[k]; ok {
+				seq++
+				batIdxVals[seq] = val
+			}
+		}
+		if val, ok := tbVals["TB1T"]; ok {
+			batIdxVals[1] = val
+		}
+		if val, ok := tbVals["TB2T"]; ok {
+			batIdxVals[2] = val
+		}
+		for idx := 1; idx <= 3; idx++ {
+			if val, ok := batIdxVals[idx]; ok {
+				name, help, idxStr := legacyMetricMeta(model.CategoryTemperature, fmt.Sprintf("Battery %d", idx))
+				emitOne(name, help, idxStr, fmt.Sprintf("TB%dT", idx-1), val)
+			}
+		}
 	}
 
 	// Fans: match real v1.1.1 exposition (1-based index, independent fan count, valid fields only).
@@ -172,6 +210,8 @@ func emitLegacy(ch chan<- prometheus.Metric, snap *model.Snapshot) {
 			emitOne("sensor_battery_battery_health", "Battery Battery Health", "", "", b.HealthRatio*100.0)
 		}
 	}
+
+	return emittedCount
 }
 
 func legacyMetricMeta(cat model.Category, description string) (name, help, index string) {

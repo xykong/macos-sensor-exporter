@@ -1,12 +1,16 @@
 package cmd
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/xykong/macos-sensor-exporter/internal/model"
 )
 
 func newTestStartCmd() *cobra.Command {
@@ -151,5 +155,32 @@ func TestBuildCollectorsRejectsCommaOnlyList(t *testing.T) {
 	cols, err := buildCollectors(CollectorOptions{EnabledList: "smc,thermal"})
 	if err != nil || len(cols) != 2 {
 		t.Fatalf("buildCollectors(smc,thermal) = (%d, %v), want (2, nil)", len(cols), err)
+	}
+}
+
+// TestRenderSnapshotTableShowsIOReportChannelID verifies R15b:
+// distinct providers normalizing to the same channel name (Rail-1 / Rail 1 -> rail_1)
+// remain distinguishable via CHANNEL_ID in table output.
+func TestRenderSnapshotTableShowsIOReportChannelID(t *testing.T) {
+	snap := &model.Snapshot{
+		Hardware: model.HardwareInfo{Model: "Mac17,7", Chip: "Apple M5 Max", Arch: "arm64", OSVersion: "27.2.1", OSBuild: "26B131"},
+		IOReport: model.IOReportData{
+			Available:     true,
+			ResetOverflow: true,
+			Energy: []model.IOReportEnergyChannel{
+				{Subsystem: "other", Channel: "rail_1", ChannelID: "1111222233334444", EnergyJoules: 5.0, PowerWatts: 1.5, HasPower: true, Active: true},
+				{Subsystem: "other", Channel: "rail_1", ChannelID: "aaaabbbbccccdddd", EnergyJoules: 7.0, PowerWatts: 2.5, HasPower: true, Active: true},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	if err := renderSnapshotTable(&buf, snap); err != nil {
+		t.Fatalf("renderSnapshotTable failed: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"CHANNEL_ID", "1111222233334444", "aaaabbbbccccdddd", "reset_overflow=true"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("R15b/R13b violation: table output missing %q:\n%s", want, out)
+		}
 	}
 }

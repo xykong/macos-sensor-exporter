@@ -25,6 +25,7 @@ typedef struct {
 
 typedef struct {
     int                client_ok;
+    int                enum_ok;
     int                service_count;
     int                reading_count;
     int                truncated;

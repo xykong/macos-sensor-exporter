@@ -1,7 +1,9 @@
 package smc
 
 import (
+	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -251,14 +253,65 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 		t.Fatalf("R02 violation: truncated scan must not set discoveryComplete=true")
 	}
 
-	// 5. Empty inventory MUST honor scheduled backoff (R02).
+	// 5. Empty inventory MUST honor scheduled backoff AND return an error during backoff (R02a).
 	emptyCol := NewCollector(false)
-	_ = emptyCol.applyDiscoveryResultLocked(nil, nil, false, 1, 0, t0)
+	if err := emptyCol.applyDiscoveryResultLocked(nil, nil, false, 1, 0, t0); err == nil {
+		t.Fatalf("R02a violation: empty discovery with indexErrors=1 must return error")
+	}
 	if emptyCol.shouldRunDiscoveryLocked(t0.Add(5 * time.Second)) {
 		t.Fatalf("R02 violation: empty inventory bypassed scheduled backoff")
 	}
+	if err := emptyCol.ensureDiscovered(context.Background(), 0, platform.FamilyM5, t0.Add(5*time.Second)); err == nil {
+		t.Fatalf("R02a violation: empty inventory during backoff returned nil instead of error")
+	}
 	if !emptyCol.shouldRunDiscoveryLocked(t0.Add(20 * time.Second)) {
 		t.Fatalf("empty inventory should retry once backoff elapses")
+	}
+
+	// 6. R02b: Abnormal SMC metadata status (e.g. 0x85) or zero size on known key counts as metaErr
+	// so partial refresh retains known TB1T instead of dropping it with complete=true.
+	if ok, mErr := classifyMetaReply(true, 0x84, 0, false); ok || mErr {
+		t.Fatalf("unknown key 0x84 should be normal absence: ok=%v mErr=%v", ok, mErr)
+	}
+	if ok, mErr := classifyMetaReply(true, 0x85, 0, true); ok || !mErr {
+		t.Fatalf("R02b violation: known key status 0x85 must be metaErr=true: ok=%v mErr=%v", ok, mErr)
+	}
+	if ok, mErr := classifyMetaReply(true, 0x85, 0, false); ok || !mErr {
+		t.Fatalf("R02b violation: non-0x84 non-zero status 0x85 must be metaErr=true: ok=%v mErr=%v", ok, mErr)
+	}
+	if ok, mErr := classifyMetaReply(true, 0, 0, true); ok || !mErr {
+		t.Fatalf("R02b violation: known key zero dataSize must be metaErr=true: ok=%v mErr=%v", ok, mErr)
+	}
+
+	colTB := NewCollector(false)
+	initWithTB := []discoveredEntry{
+		{meta: KeyMeta{Key: "TB1T", DataType: "flt", DataSize: 4}},
+		{meta: KeyMeta{Key: "Tp01", DataType: "flt", DataSize: 4}},
+	}
+	if err := colTB.applyDiscoveryResultLocked(initWithTB, fansOnly, false, 0, 0, t0); err != nil || !colTB.discoveryComplete {
+		t.Fatalf("initial TB1T discovery failed: err=%v complete=%v", err, colTB.discoveryComplete)
+	}
+	// Refresh where TB1T returned metaErr (metaErrors=1) and only Tp01 succeeded: TB1T MUST survive!
+	if err := colTB.applyDiscoveryResultLocked(initWithTB[1:], fansOnly, false, 0, 1, t0.Add(time.Hour)); err != nil {
+		t.Fatalf("meta-error refresh returned unexpected error: %v", err)
+	}
+	if colTB.discoveryComplete || len(colTB.entries) != 2 {
+		t.Fatalf("R02b violation: known TB1T lost or marked complete on metaErrors=1: complete=%v len=%d", colTB.discoveryComplete, len(colTB.entries))
+	}
+
+	// 7. R02c: Union-merging two disjoint 8192-key truncated scans MUST stay capped at maxDiscoveredSMCKeys.
+	colCap := NewCollector(false)
+	batchA := make([]discoveredEntry, maxDiscoveredSMCKeys)
+	batchB := make([]discoveredEntry, maxDiscoveredSMCKeys)
+	for i := range maxDiscoveredSMCKeys {
+		batchA[i] = discoveredEntry{meta: KeyMeta{Key: fmt.Sprintf("A%03d", i), DataType: "flt", DataSize: 4}}
+		batchB[i] = discoveredEntry{meta: KeyMeta{Key: fmt.Sprintf("B%03d", i), DataType: "flt", DataSize: 4}}
+	}
+	_ = colCap.applyDiscoveryResultLocked(batchA, nil, true, 0, 0, t0)
+	_ = colCap.applyDiscoveryResultLocked(batchB, nil, true, 0, 0, t0.Add(20*time.Second))
+	if len(colCap.entries) != maxDiscoveredSMCKeys || !colCap.truncated || colCap.discoveryComplete {
+		t.Fatalf("R02c violation: merged inventory must stay capped at %d with truncated=true, got len=%d trunc=%v complete=%v",
+			maxDiscoveredSMCKeys, len(colCap.entries), colCap.truncated, colCap.discoveryComplete)
 	}
 }
 

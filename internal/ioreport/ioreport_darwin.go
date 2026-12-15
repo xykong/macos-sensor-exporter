@@ -40,6 +40,7 @@ type rawEnergySample struct {
 	driverID  uint64
 	channelID uint64
 	idHash    uint64
+	ambiguous bool
 	subgroup  string
 	channel   string
 	unit      string
@@ -71,8 +72,12 @@ type Collector struct {
 	nextMissingTryAt time.Time
 	missingBackoff   time.Duration
 
-	energyConsecFails int
-	gpuConsecFails    int
+	energyConsecFails   int
+	energyReopenBackoff time.Duration
+	nextEnergyReopenAt  time.Time
+	gpuConsecFails      int
+	gpuReopenBackoff    time.Duration
+	nextGPUReopenAt     time.Time
 
 	baselines      map[uint64]channelBaseline
 	hasPrevCLTM    bool
@@ -108,7 +113,66 @@ func (c *Collector) resetHandleLocked() {
 	c.prevCLTMLayout = 0
 	c.prevCLTMTicks = 0
 	c.energyConsecFails = 0
+	c.energyReopenBackoff = 0
+	c.nextEnergyReopenAt = time.Time{}
 	c.gpuConsecFails = 0
+	c.gpuReopenBackoff = 0
+	c.nextGPUReopenAt = time.Time{}
+}
+
+func advanceBackoff(cur time.Duration) time.Duration {
+	if cur == 0 {
+		return ioreportInitialBackoff
+	}
+	next := cur * 2
+	if next > ioreportMaxBackoff {
+		return ioreportMaxBackoff
+	}
+	return next
+}
+
+// evaluateGroupHealthLocked tracks consecutive unusable observations per group and applies
+// bounded reopen backoff on persistent empty subscriptions.
+func (c *Collector) evaluateGroupHealthLocked(
+	now time.Time,
+	energySubscribed, energyUsable bool,
+	gpuSubscribed, gpuUsable bool,
+	reopenEnergy func(),
+	reopenGPU func(),
+) {
+	if energySubscribed && !energyUsable {
+		c.energyConsecFails++
+		if c.energyConsecFails >= 2 && (c.nextEnergyReopenAt.IsZero() || !now.Before(c.nextEnergyReopenAt)) {
+			if reopenEnergy != nil {
+				reopenEnergy()
+			}
+			clear(c.baselines)
+			c.energyConsecFails = 0
+			c.energyReopenBackoff = advanceBackoff(c.energyReopenBackoff)
+			c.nextEnergyReopenAt = now.Add(c.energyReopenBackoff)
+		}
+	} else if energyUsable {
+		c.energyConsecFails = 0
+		c.energyReopenBackoff = 0
+		c.nextEnergyReopenAt = time.Time{}
+	}
+
+	if gpuSubscribed && !gpuUsable {
+		c.gpuConsecFails++
+		c.hasPrevCLTM = false
+		if c.gpuConsecFails >= 2 && (c.nextGPUReopenAt.IsZero() || !now.Before(c.nextGPUReopenAt)) {
+			if reopenGPU != nil {
+				reopenGPU()
+			}
+			c.gpuConsecFails = 0
+			c.gpuReopenBackoff = advanceBackoff(c.gpuReopenBackoff)
+			c.nextGPUReopenAt = now.Add(c.gpuReopenBackoff)
+		}
+	} else if gpuUsable {
+		c.gpuConsecFails = 0
+		c.gpuReopenBackoff = 0
+		c.nextGPUReopenAt = time.Time{}
+	}
 }
 
 // updateMissingRetryScheduleLocked advances backoff ONLY when an actual initialization
@@ -198,29 +262,16 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	}
 
 	// Require usable observations (not just an empty non-NULL dict) before resetting group failures.
-	energyUsable := raw.energy_sample_ok != 0 && (raw.energy_count > 0 || raw.reset_count > 0 || raw.reset_overflow != 0)
-	if raw.energy_subscribed != 0 && !energyUsable {
-		c.energyConsecFails++
-		if c.energyConsecFails >= 2 {
-			C.mse_ioreport_reopen_energy(c.handle)
-			clear(c.baselines)
-			c.energyConsecFails = 0
-		}
-	} else if energyUsable {
-		c.energyConsecFails = 0
-	}
-
+	energyUsable := raw.energy_sample_ok != 0 && (raw.energy_count > 0 || raw.reset_count > 0 || raw.reset_overflow != 0 || raw.energy_overflow > 0)
 	gpuUsable := raw.gpu_sample_ok != 0 && (raw.has_uv_warn_instances != 0 || raw.has_uv_warn_active != 0 || raw.has_cltm != 0)
-	if raw.gpu_subscribed != 0 && !gpuUsable {
-		c.gpuConsecFails++
-		c.hasPrevCLTM = false
-		if c.gpuConsecFails >= 2 {
-			C.mse_ioreport_reopen_gpu(c.handle)
-			c.gpuConsecFails = 0
-		}
-	} else if gpuUsable {
-		c.gpuConsecFails = 0
-	}
+
+	c.evaluateGroupHealthLocked(
+		sampleTime,
+		raw.energy_subscribed != 0, energyUsable,
+		raw.gpu_subscribed != 0, gpuUsable,
+		func() { C.mse_ioreport_reopen_energy(c.handle) },
+		func() { C.mse_ioreport_reopen_gpu(c.handle) },
+	)
 
 	var samples []rawEnergySample
 	if raw.energy_sample_ok != 0 {
@@ -232,6 +283,7 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 				driverID:  uint64(e.driver_id),
 				channelID: uint64(e.channel_id),
 				idHash:    uint64(e.id_hash),
+				ambiguous: e.ambiguous != 0,
 				subgroup:  C.GoString(&e.subgroup[0]),
 				channel:   C.GoString(&e.channel[0]),
 				unit:      C.GoString(&e.unit[0]),
@@ -264,13 +316,28 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		}
 	}
 
-	snap.IOReport = c.processSampleLocked(sampleTime, samples, resetHashes, raw.reset_overflow != 0, th, uint64(raw.energy_overflow))
+	// Always apply resets and baseline updates first.
+	data := c.processSampleLocked(
+		sampleTime, samples, resetHashes,
+		raw.reset_overflow != 0,
+		th,
+		uint64(raw.energy_overflow),
+		raw.energy_overflow_saturated != 0,
+	)
+	snap.IOReport = data
+
+	// Fail explicitly when neither Energy Model nor GPU Stats produced any usable observations
+	// (preventing silent success=1 on empty non-NULL sample dicts while preserving legitimate
+	// zero-reset scrapes and single-group availability).
+	if !energyUsable && !gpuUsable {
+		return 0, fmt.Errorf("libIOReport returned no usable Energy Model or GPU Stats observations")
+	}
 	return 0, nil
 }
 
 // processSampleLocked updates per-channel baselines, invalidates zero-reset or reset-overflow
 // baselines, expires stale channels, computes interval power and verified-clamp CLTM activity,
-// and emits deterministic restart-safe ChannelIDs from first publication.
+// and emits deterministic 64-bit ChannelIDs from first publication.
 func (c *Collector) processSampleLocked(
 	now time.Time,
 	samples []rawEnergySample,
@@ -278,6 +345,7 @@ func (c *Collector) processSampleLocked(
 	resetOverflow bool,
 	th rawThrottleSample,
 	overflowCount uint64,
+	overflowSaturated bool,
 ) model.IOReportData {
 	if resetOverflow {
 		// Too many unique zero resets to track individually: invalidate all uncertain baselines.
@@ -328,6 +396,31 @@ func (c *Collector) processSampleLocked(
 		joules    float64
 	}
 
+	// Detect any anonymous-ID collisions (driverID==0 && channelID==0 sharing idHash) even
+	// when processSampleLocked is called directly with synthetic samples.
+	ambiguousHashes := make(map[uint64]struct{})
+	seenAnon := make(map[uint64]struct{})
+	for _, s := range samples {
+		idHash := s.idHash
+		if idHash == 0 {
+			idHash = channelHashGo(s.driverID, s.channelID, s.subgroup, s.channel, s.unit)
+		}
+		if s.ambiguous {
+			ambiguousHashes[idHash] = struct{}{}
+			continue
+		}
+		if s.driverID == 0 && s.channelID == 0 {
+			if _, dup := seenAnon[idHash]; dup {
+				ambiguousHashes[idHash] = struct{}{}
+			} else {
+				seenAnon[idHash] = struct{}{}
+			}
+		}
+	}
+	for idHash := range ambiguousHashes {
+		delete(c.baselines, idHash)
+	}
+
 	seenHash := make(map[uint64]struct{}, len(samples))
 	prep := make([]prepared, 0, len(samples))
 
@@ -342,6 +435,9 @@ func (c *Collector) processSampleLocked(
 		idHash := s.idHash
 		if idHash == 0 {
 			idHash = channelHashGo(s.driverID, s.channelID, s.subgroup, s.channel, s.unit)
+		}
+		if _, amb := ambiguousHashes[idHash]; amb {
+			continue
 		}
 		if _, dup := seenHash[idHash]; dup {
 			continue
@@ -362,9 +458,11 @@ func (c *Collector) processSampleLocked(
 	})
 
 	data := model.IOReportData{
-		Available:     len(prep) > 0 || throttle.Available || overflowCount > 0,
-		Throttle:      throttle,
-		OverflowCount: overflowCount,
+		Available:         len(prep) > 0 || throttle.Available || overflowCount > 0 || overflowSaturated || resetOverflow,
+		Throttle:          throttle,
+		OverflowCount:     overflowCount,
+		OverflowSaturated: overflowSaturated,
+		ResetOverflow:     resetOverflow,
 	}
 
 	for _, p := range prep {
@@ -388,7 +486,7 @@ func (c *Collector) processSampleLocked(
 		data.Energy = append(data.Energy, model.IOReportEnergyChannel{
 			Subsystem:    p.subsystem,
 			Channel:      p.normName,
-			ChannelID:    fmt.Sprintf("%08x", uint32(p.idHash)),
+			ChannelID:    fmt.Sprintf("%016x", p.idHash),
 			EnergyJoules: p.joules,
 			PowerWatts:   watts,
 			HasPower:     hasPower,
@@ -413,6 +511,13 @@ func classifyCLTMState(name string) int {
 	cs := C.CString(name)
 	defer C.free(unsafe.Pointer(cs))
 	return int(C.mse_ioreport_classify_cltm_state(cs))
+}
+
+func classifyCLTMBytes(raw []byte) int {
+	if len(raw) == 0 {
+		return -1
+	}
+	return int(C.mse_ioreport_classify_cltm_bytes((*C.char)(unsafe.Pointer(&raw[0])), C.size_t(len(raw))))
 }
 
 func normalizeChannel(s string) string {
@@ -456,7 +561,7 @@ type rawBudgetItem struct {
 	raw       int64
 }
 
-func replayCBudget(items []rawBudgetItem) (channels []string, resetHashes []uint64, resetOverflow bool, overflow uint64) {
+func replayCBudget(items []rawBudgetItem) (channels []string, ambiguousFlags []bool, resetHashes []uint64, resetOverflow bool, overflow uint64, overflowSaturated bool) {
 	snap := new(C.mse_ioreport_snapshot_t)
 	bstate := new(C.mse_ioreport_budget_state_t)
 	for _, it := range items {
@@ -474,9 +579,10 @@ func replayCBudget(items []rawBudgetItem) (channels []string, resetHashes []uint
 	}
 	for i := range int(snap.energy_count) {
 		channels = append(channels, C.GoString(&snap.energy[i].channel[0]))
+		ambiguousFlags = append(ambiguousFlags, snap.energy[i].ambiguous != 0)
 	}
 	for i := range int(snap.reset_count) {
 		resetHashes = append(resetHashes, uint64(snap.reset_hashes[i]))
 	}
-	return channels, resetHashes, snap.reset_overflow != 0, uint64(snap.energy_overflow)
+	return channels, ambiguousFlags, resetHashes, snap.reset_overflow != 0, uint64(snap.energy_overflow), snap.energy_overflow_saturated != 0
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/xykong/macos-sensor-exporter/internal/model"
 	"github.com/xykong/macos-sensor-exporter/internal/platform"
@@ -62,6 +63,98 @@ func TestHIDAlternatingSiblingsKeepStableRegistryKeys(t *testing.T) {
 	}
 	if out1[0].Sensor == out2[0].Sensor {
 		t.Fatalf("R15 violation: alternating PMUs shared identical sensor label %q", out1[0].Sensor)
+	}
+}
+
+// TestHIDEnumFailureBackoffAndIntelShortcutRules verifies R17 without requiring hardware faults:
+// 1) CopyServices returning NULL across all queries (enumOK=false) fails on scrape 1 AND during backoff;
+// 2) enumOK=false on Intel MUST NOT latch intelShortCut;
+// 3) enumOK=true with 0 services on Intel succeeds and latches intelShortCut;
+// 4) serviceCount>0 with readingCount==0 fails explicitly.
+func TestHIDEnumFailureBackoffAndIntelShortcutRules(t *testing.T) {
+	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	// 1. Apple Silicon M5: enumOK=false fails on 1st scrape, stays failing during 30s backoff, recovers after backoff.
+	now := t0
+	probes := 0
+	probeResp := hidProbeResult{clientOK: true, enumOK: false, serviceCount: 0}
+	colM5 := NewCollector(false)
+	colM5.nowFn = func() time.Time { return now }
+	colM5.probeFn = func() hidProbeResult {
+		probes++
+		return probeResp
+	}
+
+	snap1 := model.Snapshot{Hardware: model.HardwareInfo{Family: string(platform.FamilyM5)}}
+	if _, err := colM5.Collect(context.Background(), &snap1); err == nil {
+		t.Fatalf("R17 violation: enumOK=false on M5 returned nil error")
+	}
+	if probes != 1 {
+		t.Fatalf("expected 1 probe, got %d", probes)
+	}
+	// Scrape 2 during 30s backoff MUST skip native probe AND still return error!
+	now = t0.Add(5 * time.Second)
+	snap2 := model.Snapshot{Hardware: model.HardwareInfo{Family: string(platform.FamilyM5)}}
+	if _, err := colM5.Collect(context.Background(), &snap2); err == nil {
+		t.Fatalf("R17 violation: M5 scrape during enum-failure backoff returned nil error")
+	}
+	if probes != 1 {
+		t.Fatalf("backoff should avoid re-probing before 30s elapsed, got probes=%d", probes)
+	}
+	// After backoff elapses, healthy probe recovers cleanly.
+	now = t0.Add(35 * time.Second)
+	probeResp = hidProbeResult{
+		clientOK: true, enumOK: true, serviceCount: 1, readingCount: 1,
+		records: []rawReading{{category: model.CategoryTemperature, unit: model.UnitCelsius, serviceID: 0x1111, name: "PMU tdev0", value: 42.0}},
+	}
+	snap3 := model.Snapshot{Hardware: model.HardwareInfo{Family: string(platform.FamilyM5)}}
+	if _, err := colM5.Collect(context.Background(), &snap3); err != nil || len(snap3.Readings) != 1 {
+		t.Fatalf("expected recovery after backoff, got readings=%d err=%v", len(snap3.Readings), err)
+	}
+
+	// 2. Intel: enumOK=false MUST return error and MUST NOT latch intelShortCut.
+	now = t0
+	intelProbes := 0
+	colIntel := NewCollector(false)
+	colIntel.nowFn = func() time.Time { return now }
+	colIntel.probeFn = func() hidProbeResult {
+		intelProbes++
+		return hidProbeResult{clientOK: true, enumOK: false, serviceCount: 0}
+	}
+	snapI1 := model.Snapshot{Hardware: model.HardwareInfo{Family: string(platform.FamilyIntel)}}
+	if _, err := colIntel.Collect(context.Background(), &snapI1); err == nil {
+		t.Fatalf("R17 violation: Intel enumOK=false returned nil")
+	}
+	if colIntel.intelShortCut {
+		t.Fatalf("R17 violation: enumOK=false must NOT latch intelShortCut")
+	}
+
+	// 3. Intel: enumOK=true with 0 Apple Silicon services succeeds and latches intelShortCut.
+	now = t0.Add(35 * time.Second)
+	colIntel.probeFn = func() hidProbeResult {
+		intelProbes++
+		return hidProbeResult{clientOK: true, enumOK: true, serviceCount: 0}
+	}
+	snapI2 := model.Snapshot{Hardware: model.HardwareInfo{Family: string(platform.FamilyIntel)}}
+	if _, err := colIntel.Collect(context.Background(), &snapI2); err != nil {
+		t.Fatalf("Intel confirmed empty enum should succeed, got %v", err)
+	}
+	if !colIntel.intelShortCut {
+		t.Fatalf("Intel confirmed empty enum should latch intelShortCut")
+	}
+	prevProbes := intelProbes
+	if _, err := colIntel.Collect(context.Background(), &snapI2); err != nil || intelProbes != prevProbes {
+		t.Fatalf("intelShortCut should skip native probe cleanly: err=%v probes=%d->%d", err, prevProbes, intelProbes)
+	}
+
+	// 4. Services found but 0 readable events MUST return error.
+	colZeroEvt := NewCollector(false)
+	colZeroEvt.probeFn = func() hidProbeResult {
+		return hidProbeResult{clientOK: true, enumOK: true, serviceCount: 5, readingCount: 0}
+	}
+	snapZE := model.Snapshot{Hardware: model.HardwareInfo{Family: string(platform.FamilyM5)}}
+	if _, err := colZeroEvt.Collect(context.Background(), &snapZE); err == nil {
+		t.Fatalf("R17 violation: serviceCount=5 readingCount=0 must return error")
 	}
 }
 

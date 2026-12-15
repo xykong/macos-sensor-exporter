@@ -1,6 +1,7 @@
 #ifndef MSE_IOREPORT_DARWIN_H
 #define MSE_IOREPORT_DARWIN_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -17,6 +18,7 @@ typedef struct {
     uint64_t driver_id;
     uint64_t channel_id;
     uint64_t id_hash;
+    int      ambiguous;
     char     subgroup[64];
     char     channel[96];
     char     unit[32];
@@ -29,6 +31,7 @@ typedef struct {
     int                   energy_sample_ok;
     int                   energy_count;
     uint32_t              energy_overflow;
+    int                   energy_overflow_saturated;
     mse_ioreport_energy_t energy[MSE_MAX_IOREPORT_ENERGY];
 
     int                   reset_count;
@@ -65,8 +68,9 @@ void mse_ioreport_reopen_gpu(mse_ioreport_handle_t *h);
 int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out);
 
 /* Deterministic helpers exposed for unit testing C-layer CLTM and energy budget rules.
- * mse_ioreport_classify_cltm_state returns: 1 = verified clamp, 0 = known non-clamp, -1 = unknown. */
+ * mse_ioreport_classify_cltm_state / _bytes return: 1 = verified clamp, 0 = known non-clamp, -1 = unknown/invalid. */
 int mse_ioreport_classify_cltm_state(const char *state_name);
+int mse_ioreport_classify_cltm_bytes(const char *buf, size_t len);
 uint64_t mse_ioreport_channel_hash(
     uint64_t driver_id,
     uint64_t channel_id,

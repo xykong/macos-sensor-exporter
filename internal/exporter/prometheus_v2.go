@@ -353,7 +353,7 @@ func NewV2Collector(engine *Engine, build BuildInfo) *V2Collector {
 		),
 		descIOROverflow: prometheus.NewDesc(
 			"macos_ioreport_energy_overflow_channels",
-			"Number of unique positive libIOReport energy channels dropped due to buffer capacity in the latest scrape.",
+			"Number of unique positive libIOReport energy channels dropped due to buffer capacity in the latest scrape (exact lower bound of 512 when tracking table saturates; see collector_truncated).",
 			nil, nil,
 		),
 		descIORUVWarnTotal: prometheus.NewDesc(
@@ -518,7 +518,7 @@ func sanitizeLabel(s string) string {
 	return strings.ToValidUTF8(s, "?")
 }
 
-func emitSafeConstMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc, vt prometheus.ValueType, val float64, labels ...string) {
+func emitSafeConstMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc, vt prometheus.ValueType, val float64, labels ...string) bool {
 	clean := make([]string, len(labels))
 	for i, l := range labels {
 		clean[i] = sanitizeLabel(l)
@@ -526,9 +526,10 @@ func emitSafeConstMetric(ch chan<- prometheus.Metric, desc *prometheus.Desc, vt 
 	m, err := prometheus.NewConstMetric(desc, vt, val, clean...)
 	if err != nil {
 		ch <- prometheus.NewInvalidMetric(desc, err)
-		return
+		return false
 	}
 	ch <- m
+	return true
 }
 
 func (c *V2Collector) emitV2(ch chan<- prometheus.Metric, pub *PublishedSnapshot) {
@@ -727,12 +728,19 @@ func (c *V2Collector) emitV2(ch chan<- prometheus.Metric, pub *PublishedSnapshot
 	// Opt-in IOReport (per-field throttle validity + verified clamp CLTM + overflow count)
 	if snap.IOReport.Available {
 		emit("ior_ovf", c.descIOROverflow, prometheus.GaugeValue, float64(snap.IOReport.OverflowCount))
+		seenIORChan := make(map[string]struct{}, len(snap.IOReport.Energy))
 		for _, chData := range snap.IOReport.Energy {
 			cid := chData.ChannelID
 			if cid == "" {
 				cid = chData.Channel
 			}
-			dk := chData.Subsystem + "|" + chData.Channel + "|" + cid
+			dk := sanitizeLabel(chData.Subsystem) + "|" + sanitizeLabel(chData.Channel) + "|" + sanitizeLabel(cid)
+			// Deduplicate once per (subsystem, channel, channel_id) before emitting BOTH energy
+			// and power so energy from one source can never be paired with power from another.
+			if _, dup := seenIORChan[dk]; dup {
+				continue
+			}
+			seenIORChan[dk] = struct{}{}
 			emit("ior_e_"+dk, c.descIOREnergyJoules, prometheus.CounterValue, chData.EnergyJoules, chData.Subsystem, chData.Channel, cid)
 			if chData.HasPower {
 				emit("ior_p_"+dk, c.descIORPowerWatts, prometheus.GaugeValue, chData.PowerWatts, chData.Subsystem, chData.Channel, cid)

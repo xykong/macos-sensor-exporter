@@ -3,7 +3,7 @@ set -euo pipefail
 
 # L2 Real-Host Soak & Zero-Leak Gate (macOS):
 # 1. Builds v2 binary with ldflags and verifies --version.
-# 2. Runs 40 sequential scrapes verifying steady-state self_mach_ports remains flat
+# 2. Runs 60 sequential scrapes verifying steady-state self_mach_ports remains flat (#30 -> #60)
 #    and required hardware collectors succeed with expected series.
 # 3. Runs an 8-way concurrent burst verifying EVERY HTTP status code, required collector
 #    health in every response body, and singleflight coalescing (<= 2 real acquisitions).
@@ -56,10 +56,10 @@ sleep 1
 
 curl -sf "http://127.0.0.1:$PORT/healthz" | grep -F "OK" >/dev/null
 
-echo "=== 3. Sequential scrape latency & self_mach_ports check (40 runs, plateau #20 -> #40) ==="
+echo "=== 3. Sequential scrape latency & self_mach_ports check (60 runs, plateau #30 -> #60) ==="
 PORTS_WARM=""
 PORTS_LAST=""
-for i in $(seq 1 40); do
+for i in $(seq 1 60); do
   OUT="$TMP_DIR/m_$i.prom"
   T="$(curl -sf -o "$OUT" -w "%{time_total}" "http://127.0.0.1:$PORT/metrics")"
   MP="$(awk '/^macos_sensor_exporter_self_mach_ports /{print $2}' "$OUT")"
@@ -77,29 +77,34 @@ for i in $(seq 1 40); do
   fi
   if [ "$ARCH" = "arm64" ]; then
     if ! grep -Fq 'macos_sensor_exporter_collector_success{collector="hid"} 1' "$OUT" || \
-       ! grep -Eq '^macos_sensor_temperature_celsius\{.*source="hid"' "$OUT"; then
-      echo "FAILED: required Apple Silicon HID series missing in scrape#$i" >&2
+       ! grep -Eq '^macos_sensor_temperature_celsius\{.*source="hid"' "$OUT" || \
+       ! grep -Fq 'macos_sensor_exporter_collector_success{collector="ioreport"} 1' "$OUT" || \
+       ! grep -Eq '^macos_ioreport_energy_joules_total\{' "$OUT"; then
+      echo "FAILED: required Apple Silicon HID/IOReport series missing in scrape#$i" >&2
       exit 1
     fi
   fi
   if [ "$i" -eq 1 ]; then
-    echo "  scrape#1  time=${T}s self_mach_ports=$MP"
-  elif [ "$i" -eq 20 ]; then
+    TH="$(ps -M -p "$PID" | tail -n +2 | wc -l | tr -d ' ')"
+    echo "  scrape#1  time=${T}s self_mach_ports=$MP os_threads=$TH"
+  elif [ "$i" -eq 30 ]; then
     PORTS_WARM="$MP"
-    echo "  scrape#20 time=${T}s self_mach_ports=$MP (steady-state baseline)"
-  elif [ "$i" -eq 40 ]; then
+    TH="$(ps -M -p "$PID" | tail -n +2 | wc -l | tr -d ' ')"
+    echo "  scrape#30 time=${T}s self_mach_ports=$MP os_threads=$TH (steady-state baseline)"
+  elif [ "$i" -eq 60 ]; then
     PORTS_LAST="$MP"
-    echo "  scrape#40 time=${T}s self_mach_ports=$MP"
+    TH="$(ps -M -p "$PID" | tail -n +2 | wc -l | tr -d ' ')"
+    echo "  scrape#60 time=${T}s self_mach_ports=$MP os_threads=$TH"
   fi
 done
 PORT_DELTA=$(( ${PORTS_LAST%.*} - ${PORTS_WARM%.*} ))
-echo "  Steady-state self_mach_ports delta (#20 -> #40): $PORT_DELTA"
+echo "  Steady-state self_mach_ports delta (#30 -> #60): $PORT_DELTA"
 if [ "$PORT_DELTA" -gt 4 ]; then
   echo "FAILED: steady-state self_mach_ports grew ($PORTS_WARM -> $PORTS_LAST)" >&2
   exit 1
 fi
 
-SCRAPES_BEFORE="$(awk '/^macos_sensor_exporter_scrapes_total /{print $2}' "$TMP_DIR/m_40.prom")"
+SCRAPES_BEFORE="$(awk '/^macos_sensor_exporter_scrapes_total /{print $2}' "$TMP_DIR/m_60.prom")"
 if [ -z "$SCRAPES_BEFORE" ]; then
   echo "FAILED: missing macos_sensor_exporter_scrapes_total counter" >&2
   exit 1

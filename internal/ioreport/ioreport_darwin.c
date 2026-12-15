@@ -118,6 +118,14 @@ static int mse_ior_copy_cfstr(CFStringRef str, char *dst, size_t dst_size, int *
     if (used < 0 || (size_t)used >= dst_size) {
         used = 0;
     }
+    /* Reject strings containing embedded NUL bytes so C-string parsers never see a truncated prefix. */
+    if (used > 0 && memchr(dst, '\0', (size_t)used) != NULL) {
+        dst[0] = '\0';
+        if (out_truncated != NULL) {
+            *out_truncated = 1;
+        }
+        return 0;
+    }
     dst[used] = '\0';
     if (out_truncated != NULL && converted < len) {
         *out_truncated = 1;
@@ -166,10 +174,30 @@ static int mse_ior_aggregate_family(const char *ch) {
     return -1;
 }
 
-/* Classifies a GPU_CLTM state name strictly:
+/* Classifies a GPU_CLTM state name strictly (canonical decimal spelling only, no leading zeros):
  *   1 = verified thermal clamp state (P1..P31, L1..L31, CLTM1..CLTM31, CLTM_1..CLTM_31)
  *   0 = verified non-clamp state (OFF, NO_CLTM, NONE, NOMINAL, IDLE, UNTHROTTLED)
- *  -1 = unknown / unverified layout (causes entire CLTM sample to be suppressed). */
+ *  -1 = unknown / non-canonical layout (causes entire CLTM sample to be suppressed). */
+static int mse_parse_canonical_clamp_level(const char *p) {
+    if (p == NULL || *p < '1' || *p > '9') {
+        /* Reject empty strings and leading zeros (e.g. P0, P01, CLTM_0002). */
+        return 0;
+    }
+    unsigned long lvl = 0;
+    int digits = 0;
+    for (; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+        digits++;
+        if (digits > 2) {
+            return 0;
+        }
+        lvl = lvl * 10 + (unsigned long)(*p - '0');
+    }
+    return (lvl >= 1 && lvl <= 31) ? 1 : 0;
+}
+
 int mse_ioreport_classify_cltm_state(const char *state_name) {
     if (state_name == NULL || state_name[0] == '\0') {
         return -1;
@@ -182,20 +210,9 @@ int mse_ioreport_classify_cltm_state(const char *state_name) {
         mse_str_eq_ci(state_name, "UNTHROTTLED")) {
         return 0;
     }
-    if ((state_name[0] == 'P' || state_name[0] == 'p' ||
-         state_name[0] == 'L' || state_name[0] == 'l') &&
-        isdigit((unsigned char)state_name[1])) {
-        unsigned long lvl = 0;
-        for (const char *p = state_name + 1; *p != '\0'; p++) {
-            if (!isdigit((unsigned char)*p)) {
-                return -1;
-            }
-            lvl = lvl * 10 + (unsigned long)(*p - '0');
-            if (lvl > 31) {
-                return -1;
-            }
-        }
-        return (lvl >= 1 && lvl <= 31) ? 1 : -1;
+    if (state_name[0] == 'P' || state_name[0] == 'p' ||
+        state_name[0] == 'L' || state_name[0] == 'l') {
+        return mse_parse_canonical_clamp_level(state_name + 1) ? 1 : -1;
     }
     if ((state_name[0] == 'C' || state_name[0] == 'c') &&
         (state_name[1] == 'L' || state_name[1] == 'l') &&
@@ -205,22 +222,22 @@ int mse_ioreport_classify_cltm_state(const char *state_name) {
         if (*p == '_') {
             p++;
         }
-        if (!isdigit((unsigned char)*p)) {
-            return -1;
-        }
-        unsigned long lvl = 0;
-        for (; *p != '\0'; p++) {
-            if (!isdigit((unsigned char)*p)) {
-                return -1;
-            }
-            lvl = lvl * 10 + (unsigned long)(*p - '0');
-            if (lvl > 31) {
-                return -1;
-            }
-        }
-        return (lvl >= 1 && lvl <= 31) ? 1 : -1;
+        return mse_parse_canonical_clamp_level(p) ? 1 : -1;
     }
     return -1;
+}
+
+int mse_ioreport_classify_cltm_bytes(const char *buf, size_t len) {
+    if (buf == NULL || len == 0 || len >= 64) {
+        return -1;
+    }
+    if (memchr(buf, '\0', len) != NULL) {
+        return -1;
+    }
+    char tmp[64];
+    memcpy(tmp, buf, len);
+    tmp[len] = '\0';
+    return mse_ioreport_classify_cltm_state(tmp);
 }
 
 uint64_t mse_ioreport_channel_hash(
@@ -408,8 +425,12 @@ static void mse_ior_record_overflow_unique(mse_ioreport_snapshot_t *out, mse_ior
     }
     if (bstate->rejected_count < MSE_MAX_IOREPORT_REJECTED) {
         bstate->rejected_hashes[bstate->rejected_count++] = id_hash;
+        out->energy_overflow++;
+    } else {
+        /* Tracking table saturated: stop incrementing so energy_overflow remains an exact
+         * lower bound of provably distinct rejected IDs rather than counting duplicates. */
+        out->energy_overflow_saturated = 1;
     }
-    out->energy_overflow++;
 }
 
 int mse_ioreport_append_energy_record(
@@ -438,6 +459,16 @@ int mse_ioreport_append_energy_record(
      * if >MSE_MAX_IOREPORT_RESETS unique zeros occur so Go invalidates uncertain baselines. */
     if (raw <= 0) {
         if (raw == 0) {
+            if (driver_id == 0 && channel_id == 0) {
+                /* If an anonymous provider shares metadata with an existing anonymous entry,
+                 * mark the entry ambiguous so power/energy cannot be mixed across sources. */
+                for (int i = 0; i < out->energy_count; i++) {
+                    if (out->energy[i].id_hash == id_hash &&
+                        out->energy[i].driver_id == 0 && out->energy[i].channel_id == 0) {
+                        out->energy[i].ambiguous = 1;
+                    }
+                }
+            }
             for (int i = 0; i < out->reset_count; i++) {
                 if (out->reset_hashes[i] == id_hash) {
                     return 0;
@@ -452,25 +483,40 @@ int mse_ioreport_append_energy_record(
         return 0;
     }
 
-    /* Deduplicate retained records by stable source identity BEFORE budgeting. */
+    /* Deduplicate retained records by stable source identity BEFORE budgeting.
+     * If two items both lack valid source IDs (driver_id==0 && channel_id==0) and collide on
+     * metadata, flag the entry ambiguous so Go suppresses mixing across distinct anonymous sources. */
     for (int i = 0; i < out->energy_count; i++) {
         if (out->energy[i].id_hash == id_hash) {
+            if (driver_id == 0 && channel_id == 0 &&
+                out->energy[i].driver_id == 0 && out->energy[i].channel_id == 0) {
+                out->energy[i].ambiguous = 1;
+            }
             return 0;
         }
     }
 
     const int non_agg_limit = MSE_MAX_IOREPORT_ENERGY - MSE_IOREPORT_RESERVED_AGG;
     int agg_fam = mse_ior_aggregate_family(channel);
-    int use_reserved_agg = (agg_fam >= 0 && bstate->agg_family_counts[agg_fam] < MSE_MAX_AGG_PER_FAMILY);
 
-    if (out->energy_count >= MSE_MAX_IOREPORT_ENERGY ||
-        (!use_reserved_agg && bstate->non_agg_used >= non_agg_limit)) {
+    if (out->energy_count >= MSE_MAX_IOREPORT_ENERGY) {
+        mse_ior_record_overflow_unique(out, bstate, id_hash);
+        return 0;
+    }
+    if (agg_fam >= 0) {
+        /* Aggregate families strictly use their per-family reserved quota (MSE_MAX_AGG_PER_FAMILY)
+         * and never spill into detail slots regardless of arrival order. */
+        if (bstate->agg_family_counts[agg_fam] >= MSE_MAX_AGG_PER_FAMILY) {
+            mse_ior_record_overflow_unique(out, bstate, id_hash);
+            return 0;
+        }
+    } else if (bstate->non_agg_used >= non_agg_limit) {
         mse_ior_record_overflow_unique(out, bstate, id_hash);
         return 0;
     }
 
     mse_ioreport_energy_t *dst = &out->energy[out->energy_count++];
-    if (use_reserved_agg) {
+    if (agg_fam >= 0) {
         bstate->agg_family_counts[agg_fam]++;
     } else {
         bstate->non_agg_used++;
@@ -479,6 +525,15 @@ int mse_ioreport_append_energy_record(
     dst->driver_id = driver_id;
     dst->channel_id = channel_id;
     dst->id_hash = id_hash;
+    dst->ambiguous = 0;
+    if (driver_id == 0 && channel_id == 0) {
+        for (int i = 0; i < out->reset_count; i++) {
+            if (out->reset_hashes[i] == id_hash) {
+                dst->ambiguous = 1;
+                break;
+            }
+        }
+    }
     if (subgroup != NULL) {
         strncpy(dst->subgroup, subgroup, sizeof(dst->subgroup) - 1);
     }

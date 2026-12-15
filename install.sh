@@ -38,27 +38,67 @@ case "$ARCH" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-    # Resolve the newest stable (non-draft, non-prerelease) v<MAJOR>.x.y tag via structured JSON parsing.
-    RELEASES_JSON="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=30")"
-    if command -v python3 >/dev/null 2>&1; then
-        TAG="$(printf '%s' "$RELEASES_JSON" | python3 -c '
+    # Resolve the newest stable (non-draft, non-prerelease) v<MAJOR>.x.y tag via paginated
+    # structured JSON parsing (bounded by MAX_PAGES, default 5 pages x 100 releases = 500 releases).
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "Error: python3 is required to select a stable v${MAJOR}.x release from GitHub API JSON. Pass VERSION=<x.y.z> explicitly." >&2
+        exit 1
+    fi
+    MAX_PAGES="${MAX_PAGES:-5}"
+    PER_PAGE=100
+    TAG=""
+    PAGE=1
+    REACHED_LIMIT=0
+    while [ "$PAGE" -le "$MAX_PAGES" ]; do
+        RELEASES_JSON="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=${PER_PAGE}&page=${PAGE}")"
+        PAGE_RESULT="$(printf '%s' "$RELEASES_JSON" | python3 -c '
 import json, re, sys
 major = sys.argv[1]
+per_page = int(sys.argv[2])
 pat = re.compile(rf"^v{re.escape(major)}\.[0-9]+\.[0-9]+$")
-for rel in json.load(sys.stdin):
+items = json.load(sys.stdin)
+if not isinstance(items, list):
+    sys.stderr.write("Error: unexpected GitHub releases API response (expected JSON array)\n")
+    sys.exit(2)
+for rel in items:
     if rel.get("draft") or rel.get("prerelease"):
         continue
     tag = rel.get("tag_name", "")
     if pat.match(tag):
-        print(tag)
-        break
-' "$MAJOR")"
-    else
-        echo "Error: python3 is required to select a stable v${MAJOR}.x release from GitHub API JSON. Pass VERSION=<x.y.z> explicitly." >&2
-        exit 1
-    fi
+        print(f"FOUND:{tag}")
+        sys.exit(0)
+if len(items) < per_page:
+    print("END")
+else:
+    print("MORE")
+' "$MAJOR" "$PER_PAGE")"
+        case "$PAGE_RESULT" in
+            FOUND:*)
+                TAG="${PAGE_RESULT#FOUND:}"
+                break
+                ;;
+            END)
+                break
+                ;;
+            MORE)
+                if [ "$PAGE" -eq "$MAX_PAGES" ]; then
+                    REACHED_LIMIT=1
+                    break
+                fi
+                PAGE=$((PAGE + 1))
+                ;;
+            *)
+                echo "Error: failed to parse GitHub releases page ${PAGE}" >&2
+                exit 1
+                ;;
+        esac
+    done
     if [ -z "$TAG" ]; then
-        echo "Error: no published stable v${MAJOR}.x.y release found for ${REPO}. Pass VERSION=<x.y.z> explicitly if needed." >&2
+        if [ "$REACHED_LIMIT" -eq 1 ]; then
+            echo "Error: no published stable v${MAJOR}.x.y release found within the first $((MAX_PAGES * PER_PAGE)) releases (${MAX_PAGES} pages) of ${REPO}. Increase MAX_PAGES or pass VERSION=<x.y.z> explicitly." >&2
+        else
+            echo "Error: no published stable v${MAJOR}.x.y release found for ${REPO}. Pass VERSION=<x.y.z> explicitly if needed." >&2
+        fi
         exit 1
     fi
     VERSION="${TAG#v}"

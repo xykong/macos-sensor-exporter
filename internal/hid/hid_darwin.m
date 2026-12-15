@@ -12,7 +12,7 @@ typedef double               IOHIDFloat;
 /* Annotate private CoreFoundation constructors/copiers with CF_RETURNS_RETAINED
  * so clang static analyzer enforces 100% leak-free ownership at compile time. */
 extern IOHIDEventSystemClientRef IOHIDEventSystemClientCreate(CFAllocatorRef allocator) CF_RETURNS_RETAINED;
-extern int IOHIDEventSystemClientSetMatching(IOHIDEventSystemClientRef client, CFDictionaryRef match);
+extern void IOHIDEventSystemClientSetMatching(IOHIDEventSystemClientRef client, CFDictionaryRef match);
 extern IOHIDEventRef IOHIDServiceClientCopyEvent(IOHIDServiceClientRef service, int64_t type, int32_t options, int64_t timestamp) CF_RETURNS_RETAINED;
 extern IOHIDFloat IOHIDEventGetFloatValue(IOHIDEventRef event, int32_t field);
 
@@ -84,6 +84,7 @@ static void mse_hid_query_category(
     if (services == NULL) {
         return;
     }
+    snap->enum_ok = 1;
 
     CFIndex count = CFArrayGetCount(services);
     if (count <= 0) {
@@ -160,6 +161,17 @@ mse_hid_snapshot_t mse_hid_collect_all(void) {
                 mse_hid_query_category(client, 0xff08, 2, MSE_HID_EVENT_POWER, MSE_HID_CAT_CURRENT, 0.001, 0, &snap);
                 mse_hid_query_category(client, 0xff08, 3, MSE_HID_EVENT_POWER, MSE_HID_CAT_VOLTAGE, 0.001, 0, &snap);
                 mse_hid_query_category(client, 0xff00, 5, MSE_HID_EVENT_TEMP,  MSE_HID_CAT_TEMP,    1.0,   1, &snap);
+                if (snap.enum_ok == 0) {
+                    /* On healthy Intel Macs, Apple Silicon PMU matching returns NULL because 0
+                     * PMU services exist, whereas an unfiltered CopyServices still returns the
+                     * host's standard HID services. If unfiltered CopyServices also returns NULL,
+                     * HID enumeration itself failed/is denied and enum_ok stays 0. */
+                    IOHIDEventSystemClientSetMatching(client, NULL);
+                    MSE_CF_AUTORELEASE CFArrayRef all_services = IOHIDEventSystemClientCopyServices(client);
+                    if (all_services != NULL) {
+                        snap.enum_ok = 1;
+                    }
+                }
             } else {
                 snap.client_ok = 0;
             }
@@ -180,5 +192,6 @@ void mse_hid_snapshot_free(mse_hid_snapshot_t *snap) {
     snap->reading_count = 0;
     snap->service_count = 0;
     snap->client_ok = 0;
+    snap->enum_ok = 0;
     snap->truncated = 0;
 }

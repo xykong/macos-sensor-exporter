@@ -53,12 +53,17 @@ is_installed() {
     [ -f "$PLIST_PATH" ]
 }
 
-# Returns the live numeric PID if and only if launchd reports an active process.
+# Returns the live numeric PID if and only if launchd reports an active running process
+# (rejecting exiting/waiting/spawn-scheduled states even if a transient PID still answers kill -0).
 get_live_pid() {
-    local pid=""
-    pid="$(launchctl print "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null \
-        | awk '/^[[:space:]]*pid = [0-9]+$/ {print $3; exit}' || true)"
-    if [ -z "$pid" ]; then
+    local print_out="" state="" pid=""
+    if print_out="$(launchctl print "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null)"; then
+        state="$(printf '%s\n' "$print_out" | awk -F'=' '/^[[:space:]]*state = / {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}')"
+        if [ -n "$state" ] && [ "$state" != "running" ]; then
+            return 1
+        fi
+        pid="$(printf '%s\n' "$print_out" | awk '/^[[:space:]]*pid = [0-9]+$/ {print $3; exit}')"
+    else
         pid="$(launchctl list 2>/dev/null | awk -v s="$SERVICE_NAME" '$3 == s && $1 ~ /^[1-9][0-9]*$/ {print $1; exit}' || true)"
     fi
     if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
@@ -72,9 +77,65 @@ is_running() {
     get_live_pid >/dev/null
 }
 
+# Distinguishes: 0 = confirmed loaded, 1 = confirmed unloaded, 2 = launchctl query failed.
+service_loaded_state() {
+    if launchctl print "${GUI_DOMAIN}/${SERVICE_NAME}" >/dev/null 2>&1; then
+        return 0
+    fi
+    local list_out=""
+    if ! list_out="$(launchctl list 2>/dev/null)"; then
+        return 2
+    fi
+    if printf '%s\n' "$list_out" | awk '{print $3}' | grep -Fxq "$SERVICE_NAME"; then
+        return 0
+    fi
+    return 1
+}
+
 is_loaded() {
-    launchctl print "${GUI_DOMAIN}/${SERVICE_NAME}" >/dev/null 2>&1 || \
-        launchctl list 2>/dev/null | awk '{print $3}' | grep -Fxq "$SERVICE_NAME"
+    local rc=0
+    service_loaded_state || rc=$?
+    [ "$rc" -eq 0 ]
+}
+
+wait_until_running() {
+    local attempts="${1:-10}"
+    local pid=""
+    for _ in $(seq 1 "$attempts"); do
+        pid="$(get_live_pid || true)"
+        if [ -n "$pid" ]; then
+            printf '%s\n' "$pid"
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+wait_until_unloaded() {
+    local attempts="${1:-10}"
+    local rc=0
+    for _ in $(seq 1 "$attempts"); do
+        rc=0
+        service_loaded_state || rc=$?
+        if [ "$rc" -eq 1 ] && ! is_running; then
+            return 0
+        fi
+        if [ "$rc" -eq 2 ]; then
+            return 2
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+unload_existing_service() {
+    if ! launchctl bootout "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null; then
+        if ! launchctl unload "$PLIST_PATH" 2>/dev/null; then
+            return 1
+        fi
+    fi
+    return 0
 }
 
 install_service() {
@@ -101,9 +162,22 @@ install_service() {
     plutil -lint "$PLIST_PATH" >/dev/null
     echo -e "${GREEN}✓${NC} Installed plist to $PLIST_PATH (binary=$BINARY_PATH)"
 
-    if is_loaded; then
-        launchctl bootout "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
-            launchctl unload "$PLIST_PATH" 2>/dev/null || true
+    local load_rc=0
+    service_loaded_state || load_rc=$?
+    if [ "$load_rc" -eq 2 ]; then
+        echo -e "${RED}Error:${NC} failed to query launchd state for ${SERVICE_NAME}" >&2
+        exit 1
+    elif [ "$load_rc" -eq 0 ]; then
+        if ! unload_existing_service; then
+            echo -e "${RED}Error:${NC} failed to unload existing ${SERVICE_NAME} before reinstall" >&2
+            exit 1
+        fi
+        local wait_rc=0
+        wait_until_unloaded 10 || wait_rc=$?
+        if [ "$wait_rc" -ne 0 ]; then
+            echo -e "${RED}Error:${NC} existing ${SERVICE_NAME} did not unload cleanly before reinstall" >&2
+            exit 1
+        fi
     fi
 
     if ! launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null; then
@@ -112,10 +186,9 @@ install_service() {
     launchctl kickstart -k "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
         launchctl start "$SERVICE_NAME"
 
-    sleep 1
-    PID="$(get_live_pid || true)"
+    PID="$(wait_until_running 10 || true)"
     if [ -z "$PID" ]; then
-        echo -e "${RED}Error:${NC} launchd did not report a live running PID for ${SERVICE_NAME} after install" >&2
+        echo -e "${RED}Error:${NC} launchd did not report state=running with a live PID for ${SERVICE_NAME} after install" >&2
         exit 1
     fi
     echo -e "${GREEN}✓${NC} Service installed and running (PID $PID)"
@@ -123,12 +196,20 @@ install_service() {
 
 uninstall_service() {
     echo "Uninstalling ${SERVICE_NAME} service..."
-    if is_loaded; then
-        launchctl bootout "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
-            launchctl unload "$PLIST_PATH"
-        sleep 1
-        if is_running; then
-            echo -e "${RED}Error:${NC} ${SERVICE_NAME} is still running after unload" >&2
+    local load_rc=0
+    service_loaded_state || load_rc=$?
+    if [ "$load_rc" -eq 2 ]; then
+        echo -e "${RED}Error:${NC} failed to query launchd state; keeping $PLIST_PATH intact" >&2
+        exit 1
+    elif [ "$load_rc" -eq 0 ]; then
+        if ! unload_existing_service; then
+            echo -e "${RED}Error:${NC} failed to unload ${SERVICE_NAME}; keeping $PLIST_PATH intact" >&2
+            exit 1
+        fi
+        local wait_rc=0
+        wait_until_unloaded 10 || wait_rc=$?
+        if [ "$wait_rc" -ne 0 ]; then
+            echo -e "${RED}Error:${NC} ${SERVICE_NAME} is still loaded or running after unload; keeping $PLIST_PATH intact" >&2
             exit 1
         fi
     fi
@@ -146,7 +227,12 @@ start_service() {
         exit 1
     fi
     echo "Starting ${SERVICE_NAME}..."
-    if ! is_loaded; then
+    local load_rc=0
+    service_loaded_state || load_rc=$?
+    if [ "$load_rc" -eq 2 ]; then
+        echo -e "${RED}Error:${NC} failed to query launchd state for ${SERVICE_NAME}" >&2
+        exit 1
+    elif [ "$load_rc" -eq 1 ]; then
         if ! launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/dev/null; then
             launchctl load -w "$PLIST_PATH"
         fi
@@ -154,10 +240,9 @@ start_service() {
     launchctl kickstart -k "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
         launchctl start "$SERVICE_NAME"
 
-    sleep 1
-    PID="$(get_live_pid || true)"
+    PID="$(wait_until_running 10 || true)"
     if [ -z "$PID" ]; then
-        echo -e "${RED}Error:${NC} Failed to start ${SERVICE_NAME} (no live PID reported by launchd)" >&2
+        echo -e "${RED}Error:${NC} Failed to start ${SERVICE_NAME} (launchd did not report state=running with a live PID)" >&2
         exit 1
     fi
     echo -e "${GREEN}✓${NC} Service started (PID $PID)"
@@ -169,14 +254,22 @@ stop_service() {
         exit 1
     fi
     echo "Stopping ${SERVICE_NAME}..."
-    if is_loaded; then
-        launchctl bootout "${GUI_DOMAIN}/${SERVICE_NAME}" 2>/dev/null || \
-            launchctl unload "$PLIST_PATH"
-    fi
-    sleep 1
-    if is_running; then
-        echo -e "${RED}Error:${NC} ${SERVICE_NAME} is still running after stop" >&2
+    local load_rc=0
+    service_loaded_state || load_rc=$?
+    if [ "$load_rc" -eq 2 ]; then
+        echo -e "${RED}Error:${NC} failed to query launchd state for ${SERVICE_NAME}" >&2
         exit 1
+    elif [ "$load_rc" -eq 0 ]; then
+        if ! unload_existing_service; then
+            echo -e "${RED}Error:${NC} failed to unload ${SERVICE_NAME}" >&2
+            exit 1
+        fi
+        local wait_rc=0
+        wait_until_unloaded 10 || wait_rc=$?
+        if [ "$wait_rc" -ne 0 ]; then
+            echo -e "${RED}Error:${NC} ${SERVICE_NAME} is still loaded or running after stop" >&2
+            exit 1
+        fi
     fi
     echo -e "${GREEN}✓${NC} Service stopped"
 }

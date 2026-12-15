@@ -25,6 +25,8 @@ const (
 	// Verified 4-byte AppleSMC fan key format (F0Ac..F9Ac) covers up to 10 fans.
 	maxFans = 10
 
+	smcResultKeyNotFound = 0x84
+
 	smcIncompleteInitialBackoff = 15 * time.Second
 	smcIncompleteMaxBackoff     = 5 * time.Minute
 	smcPeriodicRefreshInterval  = 30 * time.Minute
@@ -64,9 +66,32 @@ func NewCollector(discoverAll bool) *Collector {
 func (c *Collector) Name() string         { return "smc" }
 func (c *Collector) DefaultEnabled() bool { return true }
 
-// readMeta separates kernel/transport errors (transportErr=true) from valid SMC non-zero
-// status codes on unsupported keys (transportErr=false, ok=false).
-func readMeta(conn C.io_connect_t, key string) (meta KeyMeta, ok bool, transportErr bool) {
+// classifyMetaReply separates valid metadata (ok=true), explicitly unsupported keys
+// (0x84 kSMCKeyNotFound on unknown keys -> ok=false, metaErr=false), and abnormal
+// SMC/transport failures (non-KERN_SUCCESS, any non-0x84 non-zero SMC result, or
+// zero-sized/error reply on a previously verified known key -> metaErr=true).
+func classifyMetaReply(krOK bool, smcRes uint8, dataSize uint32, isKnown bool) (ok bool, metaErr bool) {
+	if !krOK {
+		return false, true
+	}
+	if smcRes != 0 {
+		if smcRes == smcResultKeyNotFound && !isKnown {
+			return false, false
+		}
+		return false, true
+	}
+	if dataSize == 0 {
+		if isKnown {
+			return false, true
+		}
+		return false, false
+	}
+	return true, false
+}
+
+// readMeta separates kernel/abnormal SMC metadata errors (metaErr=true) from confirmed
+// absent keys (metaErr=false, ok=false).
+func readMeta(conn C.io_connect_t, key string, isKnown bool) (meta KeyMeta, ok bool, metaErr bool) {
 	if len(key) != 4 {
 		return KeyMeta{}, false, false
 	}
@@ -77,11 +102,9 @@ func readMeta(conn C.io_connect_t, key string) (meta KeyMeta, ok bool, transport
 	var cmeta C.mse_smc_key_meta_t
 	var smcRes C.uint8_t
 	kr := C.mse_smc_read_key_info(conn, &ckey[0], &cmeta, &smcRes)
-	if kr != C.KERN_SUCCESS {
-		return KeyMeta{}, false, true
-	}
-	if smcRes != 0 || cmeta.data_size == 0 {
-		return KeyMeta{}, false, false
+	ok, metaErr = classifyMetaReply(kr == C.KERN_SUCCESS, uint8(smcRes), uint32(cmeta.data_size), isKnown)
+	if !ok {
+		return KeyMeta{}, false, metaErr
 	}
 	return KeyMeta{
 		Key:      key,
@@ -142,25 +165,59 @@ func (c *Collector) applyDiscoveryResultLocked(
 		return nil
 	}
 
+	mergedTruncated := false
 	if complete {
 		sort.Slice(newEntries, func(i, j int) bool {
 			return newEntries[i].meta.Key < newEntries[j].meta.Key
 		})
+		if len(newEntries) > maxDiscoveredSMCKeys {
+			newEntries = newEntries[:maxDiscoveredSMCKeys]
+			mergedTruncated = true
+		}
 		c.entries = newEntries
 		c.fanMetas = newFans
 	} else {
-		// Union-merge by key identity so an incomplete/truncated scan never replaces or drops
-		// previously verified keys (e.g. Tp02) with a different partial subset (e.g. Tp03).
-		byKey := make(map[string]discoveredEntry, len(c.entries)+len(newEntries))
-		for _, e := range c.entries {
-			byKey[e.meta.Key] = e
-		}
+		// Bounded union-merge by key identity: prefer the most recently observed keys
+		// (newEntries) first, then retain prior verified keys up to maxDiscoveredSMCKeys
+		// so partial scans never drop known keys or grow retained inventory unboundedly.
+		recentByKey := make(map[string]discoveredEntry, len(newEntries))
 		for _, e := range newEntries {
-			byKey[e.meta.Key] = e
+			recentByKey[e.meta.Key] = e
 		}
-		merged := make([]discoveredEntry, 0, len(byKey))
-		for _, e := range byKey {
-			merged = append(merged, e)
+		recent := make([]discoveredEntry, 0, len(recentByKey))
+		for _, e := range recentByKey {
+			recent = append(recent, e)
+		}
+		sort.Slice(recent, func(i, j int) bool {
+			return recent[i].meta.Key < recent[j].meta.Key
+		})
+
+		priorOnly := make([]discoveredEntry, 0, len(c.entries))
+		for _, e := range c.entries {
+			if _, exists := recentByKey[e.meta.Key]; !exists {
+				priorOnly = append(priorOnly, e)
+			}
+		}
+		sort.Slice(priorOnly, func(i, j int) bool {
+			return priorOnly[i].meta.Key < priorOnly[j].meta.Key
+		})
+
+		totalUnique := len(recent) + len(priorOnly)
+		capLimit := maxDiscoveredSMCKeys
+		if totalUnique > capLimit {
+			mergedTruncated = true
+		}
+
+		merged := make([]discoveredEntry, 0, min(totalUnique, capLimit))
+		if len(recent) >= capLimit {
+			merged = append(merged, recent[:capLimit]...)
+		} else {
+			merged = append(merged, recent...)
+			rem := capLimit - len(merged)
+			if len(priorOnly) > rem {
+				priorOnly = priorOnly[:rem]
+			}
+			merged = append(merged, priorOnly...)
 		}
 		sort.Slice(merged, func(i, j int) bool {
 			return merged[i].meta.Key < merged[j].meta.Key
@@ -177,9 +234,9 @@ func (c *Collector) applyDiscoveryResultLocked(
 	if _, hasFNum := c.fanMetas["FNum"]; hasFNum {
 		c.hadFans = true
 	}
-	c.truncated = truncated
+	c.truncated = truncated || mergedTruncated
 
-	if complete {
+	if complete && !mergedTruncated {
 		c.discoveryComplete = true
 		c.incompleteBackoff = 0
 		c.nextRediscoverAt = now.Add(smcPeriodicRefreshInterval)
@@ -204,6 +261,10 @@ func (c *Collector) scheduleIncompleteRetryLocked(now time.Time) {
 
 func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, fam platform.Family, now time.Time) error {
 	if !c.shouldRunDiscoveryLocked(now) {
+		if len(c.entries) == 0 && len(c.fanMetas) == 0 {
+			return fmt.Errorf("AppleSMC sensor inventory unavailable (next discovery retry in %s)",
+				c.nextRediscoverAt.Sub(now).Round(time.Second))
+		}
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -236,6 +297,14 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 		truncated = true
 	}
 
+	knownKeys := make(map[string]struct{}, len(c.entries)+len(c.fanMetas))
+	for _, e := range c.entries {
+		knownKeys[e.meta.Key] = struct{}{}
+	}
+	for k := range c.fanMetas {
+		knownKeys[k] = struct{}{}
+	}
+
 	seen := make(map[string]struct{}, 256)
 	entries := make([]discoveredEntry, 0, 128)
 	fanMetas := make(map[string]KeyMeta, 32)
@@ -264,13 +333,14 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 			continue
 		}
 		seen[k] = struct{}{}
+		_, isKnown := knownKeys[k]
 
 		// Only inspect metadata for candidate sensor prefixes (T, P, V, I, F).
 		switch k[0] {
 		case 'F':
 			if k == "FNum" || k == "Ftst" || (k[1] >= '0' && k[1] <= '9') {
-				meta, ok, tErr := readMeta(conn, k)
-				if tErr {
+				meta, ok, mErr := readMeta(conn, k, isKnown)
+				if mErr {
 					metaErrors++
 					continue
 				}
@@ -279,8 +349,8 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 				}
 			}
 		case 'T', 'P', 'V', 'I':
-			meta, ok, tErr := readMeta(conn, k)
-			if tErr {
+			meta, ok, mErr := readMeta(conn, k, isKnown)
+			if mErr {
 				metaErrors++
 				continue
 			}
@@ -315,6 +385,9 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	fam := platform.Family(snap.Hardware.Family)
 	if err := c.ensureDiscovered(ctx, conn, fam, now); err != nil {
 		return 0, err
+	}
+	if len(c.entries) == 0 && len(c.fanMetas) == 0 {
+		return 0, fmt.Errorf("AppleSMC has no usable sensor or fan inventory")
 	}
 	if c.truncated {
 		snap.SMCTrunc = true
@@ -372,9 +445,13 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	if degraded {
 		c.consecutiveDegradedFails++
 		if c.consecutiveDegradedFails >= 2 {
-			c.discoveryComplete = false
-			c.nextRediscoverAt = time.Time{}
-			c.incompleteBackoff = 0
+			if c.discoveryComplete {
+				// Transition from healthy periodic refresh to immediate post-wake recovery scan.
+				c.discoveryComplete = false
+				c.nextRediscoverAt = time.Time{}
+				c.incompleteBackoff = 0
+			}
+			// Preserve existing incomplete-scan backoff instead of forcing a full rescan every two scrapes.
 			c.consecutiveDegradedFails = 0
 		}
 		if len(c.entries) > 0 && validDecoded == 0 {

@@ -42,32 +42,97 @@ type hidNormKey struct {
 	norm string
 }
 
+type hidProbeResult struct {
+	clientOK     bool
+	enumOK       bool
+	truncated    bool
+	serviceCount int
+	readingCount int
+	records      []rawReading
+}
+
 // Collector reads Apple Silicon IOHID sensors via a single short-lived
 // IOHIDEventSystemClientRef per scrape. Uses stable IORegistry service IDs
 // consistently so alternating sibling visibility never reassigns a label to
 // a different physical PMU/sensor.
 type Collector struct {
-	force bool
+	force   bool
+	probeFn func() hidProbeResult
+	nowFn   func() time.Time
 
-	mu               sync.Mutex
-	intelShortCut    bool
-	nextEmptyProbeAt time.Time
-	emptyBackoff     time.Duration
-	pairOwners       map[hidNormKey]uint64
-	collidingKeys    map[hidNormKey]struct{}
+	mu              sync.Mutex
+	intelShortCut   bool
+	nextFailRetryAt time.Time
+	failBackoff     time.Duration
+	lastFailReason  string
+	pairOwners      map[hidNormKey]uint64
+	collidingKeys   map[hidNormKey]struct{}
 }
 
 // NewCollector creates a clean-room IOHID sensor collector.
 func NewCollector(force bool) *Collector {
 	return &Collector{
 		force:         force,
+		probeFn:       collectNativeHID,
+		nowFn:         time.Now,
 		pairOwners:    make(map[hidNormKey]uint64),
 		collidingKeys: make(map[hidNormKey]struct{}),
 	}
 }
 
+func collectNativeHID() hidProbeResult {
+	raw := C.mse_hid_collect_all()
+	defer C.mse_hid_snapshot_free(&raw)
+
+	res := hidProbeResult{
+		clientOK:     raw.client_ok != 0,
+		enumOK:       raw.enum_ok != 0,
+		truncated:    raw.truncated != 0,
+		serviceCount: int(raw.service_count),
+		readingCount: int(raw.reading_count),
+	}
+	if res.readingCount > 0 && raw.readings != nil {
+		cSlice := unsafe.Slice(raw.readings, res.readingCount)
+		res.records = make([]rawReading, 0, res.readingCount)
+		for i := range res.readingCount {
+			item := cSlice[i]
+			cat, unit, ok := mapHIDCategory(item.category)
+			if !ok {
+				continue
+			}
+			res.records = append(res.records, rawReading{
+				category:  cat,
+				unit:      unit,
+				serviceID: uint64(item.service_id),
+				name:      strings.TrimSpace(C.GoString(&item.name[0])),
+				value:     float64(item.value),
+			})
+		}
+	}
+	return res
+}
+
 func (c *Collector) Name() string         { return "hid" }
 func (c *Collector) DefaultEnabled() bool { return true }
+
+func (c *Collector) scheduleFailureBackoffLocked(now time.Time, reason string) {
+	if c.failBackoff == 0 {
+		c.failBackoff = hidInitialRetryBackoff
+	} else {
+		c.failBackoff *= 2
+		if c.failBackoff > hidMaxRetryBackoff {
+			c.failBackoff = hidMaxRetryBackoff
+		}
+	}
+	c.nextFailRetryAt = now.Add(c.failBackoff)
+	c.lastFailReason = reason
+}
+
+func (c *Collector) clearFailureBackoffLocked() {
+	c.failBackoff = 0
+	c.nextFailRetryAt = time.Time{}
+	c.lastFailReason = ""
+}
 
 func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, error) {
 	c.mu.Lock()
@@ -77,76 +142,69 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		return 0, err
 	}
 
+	now := time.Now()
+	if c.nowFn != nil {
+		now = c.nowFn()
+	}
+
 	fam := platform.Family(snap.Hardware.Family)
 	if !c.force {
 		if c.intelShortCut {
 			return 0, nil
 		}
-		if !c.nextEmptyProbeAt.IsZero() && time.Now().Before(c.nextEmptyProbeAt) {
-			return 0, nil
+		if !c.nextFailRetryAt.IsZero() && now.Before(c.nextFailRetryAt) {
+			return 0, fmt.Errorf("IOHID sensors unavailable (%s; next retry in %s)",
+				c.lastFailReason, c.nextFailRetryAt.Sub(now).Round(time.Second))
 		}
 	}
 
-	raw := C.mse_hid_collect_all()
-	defer C.mse_hid_snapshot_free(&raw)
+	probe := collectNativeHID
+	if c.probeFn != nil {
+		probe = c.probeFn
+	}
+	res := probe()
 
 	// Never latch a failed IOHIDEventSystemClientCreate (e.g. during WindowServer restart).
-	if raw.client_ok == 0 {
+	if !res.clientOK {
+		c.scheduleFailureBackoffLocked(now, "IOHIDEventSystemClientCreate failed")
 		return 0, fmt.Errorf("IOHIDEventSystemClientCreate failed (WindowServer unavailable)")
 	}
 
-	if raw.truncated != 0 {
+	// Never treat an enumeration failure (CopyServices NULL on all matched AND unfiltered queries)
+	// as a normal unsupported/empty host, and never latch intelShortCut on enumeration error.
+	if !res.enumOK {
+		c.scheduleFailureBackoffLocked(now, "IOHIDEventSystemClientCopyServices enumeration failed")
+		return 0, fmt.Errorf("IOHIDEventSystemClientCopyServices enumeration failed across all queries")
+	}
+
+	if res.truncated {
 		snap.HIDTrunc = true
 	}
 
-	if int(raw.service_count) == 0 {
-		if !c.force {
-			if fam == platform.FamilyIntel {
-				// Intel Macs expose no Apple Silicon IOHID sensor services; short-circuit.
+	if res.serviceCount == 0 {
+		if fam == platform.FamilyIntel {
+			// Enumeration explicitly succeeded on Intel and confirmed 0 Apple Silicon PMU HID services.
+			c.clearFailureBackoffLocked()
+			if !c.force {
 				c.intelShortCut = true
-			} else {
-				// On Apple Silicon (or unknown family), retry with bounded backoff rather than latching forever.
-				if c.emptyBackoff == 0 {
-					c.emptyBackoff = hidInitialRetryBackoff
-				} else {
-					c.emptyBackoff *= 2
-					if c.emptyBackoff > hidMaxRetryBackoff {
-						c.emptyBackoff = hidMaxRetryBackoff
-					}
-				}
-				c.nextEmptyProbeAt = time.Now().Add(c.emptyBackoff)
 			}
+			return 0, nil
 		}
-		return 0, nil
+		// On Apple Silicon (or unknown family), 0 matched HID services is abnormal: back off
+		// probes to avoid hammering WindowServer while continuing to report failure.
+		reason := fmt.Sprintf("IOHID enumeration matched 0 sensor services on family %q", string(fam))
+		c.scheduleFailureBackoffLocked(now, reason)
+		return 0, fmt.Errorf("%s", reason)
 	}
 
-	// Services are present; reset any empty-probe backoff.
-	c.emptyBackoff = 0
-	c.nextEmptyProbeAt = time.Time{}
+	// Services are present; reset any failure backoff.
+	c.clearFailureBackoffLocked()
 
-	n := int(raw.reading_count)
-	if n <= 0 || raw.readings == nil {
-		return 0, fmt.Errorf("IOHID matched %d sensor services but returned 0 readable events", int(raw.service_count))
+	if res.readingCount <= 0 || len(res.records) == 0 {
+		return 0, fmt.Errorf("IOHID matched %d sensor services but returned 0 readable events", res.serviceCount)
 	}
 
-	cSlice := unsafe.Slice(raw.readings, n)
-	records := make([]rawReading, 0, n)
-	for i := range n {
-		item := cSlice[i]
-		cat, unit, ok := mapHIDCategory(item.category)
-		if !ok {
-			continue
-		}
-		records = append(records, rawReading{
-			category:  cat,
-			unit:      unit,
-			serviceID: uint64(item.service_id),
-			name:      strings.TrimSpace(C.GoString(&item.name[0])),
-			value:     float64(item.value),
-		})
-	}
-
-	readings, dropped := c.processHIDRecordsLocked(records)
+	readings, dropped := c.processHIDRecordsLocked(res.records)
 	snap.Readings = append(snap.Readings, readings...)
 	return dropped, nil
 }

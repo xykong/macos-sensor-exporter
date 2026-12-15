@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net"
 	"net/http"
 	"os/signal"
 	"path"
@@ -30,6 +31,7 @@ type ServerConfig struct {
 	MetricsPath    string
 	MetricsMode    MetricsMode
 	IncludeGoStats bool
+	CloseTimeout   time.Duration
 	Build          BuildInfo
 	Logger         *slog.Logger
 }
@@ -115,8 +117,21 @@ func NewHTTPHandler(engine *Engine, cfg ServerConfig) (http.Handler, *prometheus
 	return handler, reg, nil
 }
 
-// Serve starts the hardened HTTP server and shuts down cleanly within bounded time on SIGINT/SIGTERM.
+// Serve starts the hardened HTTP server and shuts down cleanly within bounded time on
+// SIGINT/SIGTERM or on permanent native stall (returning ErrNativeStall so LaunchAgent KeepAlive restarts).
 func Serve(ctx context.Context, engine *Engine, cfg ServerConfig) error {
+	addr := cfg.ListenAddress
+	if addr == "" {
+		addr = fmt.Sprintf(":%d", cfg.Port)
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return serveWithListener(ctx, ln, engine, cfg)
+}
+
+func serveWithListener(ctx context.Context, ln net.Listener, engine *Engine, cfg ServerConfig) error {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -124,16 +139,17 @@ func Serve(ctx context.Context, engine *Engine, cfg ServerConfig) error {
 
 	handler, _, err := NewHTTPHandler(engine, cfg)
 	if err != nil {
+		_ = ln.Close()
 		return err
 	}
 
-	addr := cfg.ListenAddress
-	if addr == "" {
-		addr = fmt.Sprintf(":%d", cfg.Port)
+	closeTimeout := cfg.CloseTimeout
+	if closeTimeout <= 0 {
+		closeTimeout = 2 * time.Second
 	}
 
 	srv := &http.Server{
-		Addr:              addr,
+		Addr:              ln.Addr().String(),
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
@@ -150,11 +166,11 @@ func Serve(ctx context.Context, engine *Engine, cfg ServerConfig) error {
 		logger.Info("starting macos-sensor-exporter",
 			"version", cfg.Build.Version,
 			"commit", cfg.Build.Commit,
-			"addr", addr,
+			"addr", ln.Addr().String(),
 			"metrics_path", cfg.MetricsPath,
 			"metrics_mode", string(cfg.MetricsMode),
 		)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)
@@ -162,8 +178,18 @@ func Serve(ctx context.Context, engine *Engine, cfg ServerConfig) error {
 
 	select {
 	case err := <-errCh:
-		_ = engine.CloseWithTimeout(2 * time.Second)
+		_ = engine.CloseWithTimeout(closeTimeout)
 		return err
+	case <-engine.FatalStall():
+		logger.Error("exporter permanently stalled; closing listener and exiting non-zero for supervisor restart")
+		engine.BeginShutdown()
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+		// CloseWithTimeout waits on inFlightWG so Closer.Close() never races a wedged native handle.
+		_ = engine.CloseWithTimeout(closeTimeout)
+		return ErrNativeStall
 	case <-sigCtx.Done():
 		logger.Info("shutting down macos-sensor-exporter gracefully")
 		// Immediately gate new scrapes and cancel Go-level loops so handlers unblock cleanly.
@@ -172,7 +198,7 @@ func Serve(ctx context.Context, engine *Engine, cfg ServerConfig) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		srvErr := srv.Shutdown(shutdownCtx)
-		closeErr := engine.CloseWithTimeout(2 * time.Second)
+		closeErr := engine.CloseWithTimeout(closeTimeout)
 		if srvErr != nil {
 			return srvErr
 		}
