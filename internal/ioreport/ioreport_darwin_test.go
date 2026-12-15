@@ -267,7 +267,8 @@ func TestIOReportResetOverflow64BitIDsAndAnonymousAmbiguity(t *testing.T) {
 	}
 
 	// 4. R15: Anonymous providers lacking valid source IDs (driverID==0 && channelID==0) that
-	// collide on metadata MUST be flagged ambiguous in C and suppressed in Go (never mixed).
+	// collide on metadata MUST be flagged ambiguous in C, suppressed in Go, AND remain suppressed
+	// across subsequent alternating-visibility scrapes (never deriving cross-source 20 W!).
 	anonItems := []rawBudgetItem{
 		{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", raw: 1000},
 		{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", raw: 2000},
@@ -277,11 +278,96 @@ func TestIOReportResetOverflow64BitIDsAndAnonymousAmbiguity(t *testing.T) {
 		t.Fatalf("R15 violation: colliding anonymous providers must be flagged ambiguous in C, got %v", ambFlags)
 	}
 	cAnon := NewCollector()
-	outAnon := cAnon.processSampleLocked(t0, []rawEnergySample{
+	outAnon1 := cAnon.processSampleLocked(t0, []rawEnergySample{
 		{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 10.0},
 		{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 20.0},
 	}, nil, false, rawThrottleSample{}, 0, false)
-	if len(outAnon.Energy) != 0 {
-		t.Fatalf("R15 violation: colliding anonymous providers must be suppressed, got %+v", outAnon.Energy)
+	if len(outAnon1.Energy) != 0 {
+		t.Fatalf("R15 violation: colliding anonymous providers must be suppressed, got %+v", outAnon1.Energy)
+	}
+	// Scrape 2: provider A alone reports 10 J -> MUST stay suppressed!
+	outAnon2 := cAnon.processSampleLocked(t0.Add(1*time.Second), []rawEnergySample{
+		{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 10.0},
+	}, nil, false, rawThrottleSample{}, 0, false)
+	// Scrape 3: provider B alone reports 30 J -> MUST stay suppressed (no 20 W)!
+	outAnon3 := cAnon.processSampleLocked(t0.Add(2*time.Second), []rawEnergySample{
+		{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 30.0},
+	}, nil, false, rawThrottleSample{}, 0, false)
+	if len(outAnon2.Energy) != 0 || len(outAnon3.Energy) != 0 {
+		t.Fatalf("R15 violation: alternating previously-collided anonymous providers leaked into output/power: s2=%+v s3=%+v", outAnon2.Energy, outAnon3.Energy)
+	}
+
+	// 5. R15 reset_overflow arrival-order invariance in C:
+	// Fill 512 distinct resets, then feed anonymous zero + positive in BOTH orders -> BOTH ambiguous!
+	for _, zeroFirst := range []bool{true, false} {
+		items := make([]rawBudgetItem, 0, 520)
+		for i := range 512 {
+			items = append(items, rawBudgetItem{driverID: 1, channelID: uint64(i + 1), subgroup: "CPU", channel: fmt.Sprintf("R%d", i), unit: "mJ", raw: 0})
+		}
+		anonZero := rawBudgetItem{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", raw: 0}
+		anonPos := rawBudgetItem{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", raw: 5000}
+		if zeroFirst {
+			items = append(items, anonZero, anonPos)
+		} else {
+			items = append(items, anonPos, anonZero)
+		}
+		_, flags, _, rOvf, _, _ := replayCBudget(items)
+		if !rOvf || len(flags) != 1 || !flags[0] {
+			t.Fatalf("R15 violation (zeroFirst=%v): anonymous positive under reset_overflow must be ambiguous: rOvf=%v flags=%v", zeroFirst, rOvf, flags)
+		}
+	}
+}
+
+// TestIOReportPostFilterUnusableReturnsError verifies P2 R12:
+// positive records that are ALL dropped by ambiguity or normalization filtering ("---") with
+// empty GPU MUST return an error, set Available=false, and advance energy failure backoff.
+func TestIOReportPostFilterUnusableReturnsError(t *testing.T) {
+	t0 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	// 1. Two colliding anonymous positives + empty GPU -> error & energyConsecFails increments.
+	c1 := NewCollector()
+	d1, err1 := c1.finishSampleLocked(
+		t0, true, true, true, true,
+		[]rawEnergySample{
+			{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 10},
+			{driverID: 0, channelID: 0, subgroup: "GPU", channel: "GPU Energy", unit: "nJ", joules: 20},
+		},
+		nil, false, rawThrottleSample{}, 0, false, nil, nil,
+	)
+	if err1 == nil || d1.Available || c1.energyConsecFails != 1 {
+		t.Fatalf("R12 violation (colliding anon): want error + Available=false + fails=1, got err=%v avail=%v fails=%d",
+			err1, d1.Available, c1.energyConsecFails)
+	}
+
+	// 2. Single punctuation-only channel "---" + empty GPU -> error & energyConsecFails increments.
+	c2 := NewCollector()
+	d2, err2 := c2.finishSampleLocked(
+		t0, true, true, true, true,
+		[]rawEnergySample{
+			{driverID: 1, channelID: 1, subgroup: "Other", channel: "---", unit: "mJ", joules: 5},
+		},
+		nil, false, rawThrottleSample{}, 0, false, nil, nil,
+	)
+	if err2 == nil || d2.Available || c2.energyConsecFails != 1 {
+		t.Fatalf("R12 violation ('---' filtered): want error + Available=false + fails=1, got err=%v avail=%v fails=%d",
+			err2, d2.Available, c2.energyConsecFails)
+	}
+
+	// 3. Legitimate zero reset + empty GPU -> succeeds!
+	c3 := NewCollector()
+	if _, err3 := c3.finishSampleLocked(
+		t0, true, true, true, true,
+		nil, []uint64{0xdeadbeef}, false, rawThrottleSample{}, 0, false, nil, nil,
+	); err3 != nil {
+		t.Fatalf("legitimate zero reset should succeed, got %v", err3)
+	}
+
+	// 4. Empty energy + valid GPU throttle -> succeeds!
+	c4 := NewCollector()
+	if _, err4 := c4.finishSampleLocked(
+		t0, true, true, true, true,
+		nil, nil, false, rawThrottleSample{hasUVWarnActive: true, uvWarnActive: 0}, 0, false, nil, nil,
+	); err4 != nil {
+		t.Fatalf("valid single GPU group should succeed, got %v", err4)
 	}
 }

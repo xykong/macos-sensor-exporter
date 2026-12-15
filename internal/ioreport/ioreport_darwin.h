@@ -89,6 +89,7 @@ int mse_ioreport_append_energy_record(
     const char *unit,
     int64_t raw
 );
+void mse_ioreport_finalize_energy_snapshot(mse_ioreport_snapshot_t *out);
 
 #ifdef __cplusplus
 }

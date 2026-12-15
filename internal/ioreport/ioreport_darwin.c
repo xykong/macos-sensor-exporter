@@ -527,10 +527,14 @@ int mse_ioreport_append_energy_record(
     dst->id_hash = id_hash;
     dst->ambiguous = 0;
     if (driver_id == 0 && channel_id == 0) {
-        for (int i = 0; i < out->reset_count; i++) {
-            if (out->reset_hashes[i] == id_hash) {
-                dst->ambiguous = 1;
-                break;
+        if (out->reset_overflow != 0) {
+            dst->ambiguous = 1;
+        } else {
+            for (int i = 0; i < out->reset_count; i++) {
+                if (out->reset_hashes[i] == id_hash) {
+                    dst->ambiguous = 1;
+                    break;
+                }
             }
         }
     }
@@ -542,6 +546,22 @@ int mse_ioreport_append_energy_record(
     dst->raw_value = raw;
     dst->value_joules = mse_unit_to_joules(raw, unit);
     return 1;
+}
+
+void mse_ioreport_finalize_energy_snapshot(mse_ioreport_snapshot_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    /* When reset_hashes overflowed, an anonymous (0,0) zero-reset could have been evicted
+     * regardless of whether zero arrived before or after positive; mark all anonymous (0,0)
+     * entries ambiguous so cross-source power is never derived. */
+    if (out->reset_overflow != 0) {
+        for (int i = 0; i < out->energy_count; i++) {
+            if (out->energy[i].driver_id == 0 && out->energy[i].channel_id == 0) {
+                out->energy[i].ambiguous = 1;
+            }
+        }
+    }
 }
 
 int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out) {
@@ -588,6 +608,7 @@ int mse_ioreport_sample(mse_ioreport_handle_t *h, mse_ioreport_snapshot_t *out) 
                     );
                     return 0;
                 });
+                mse_ioreport_finalize_energy_snapshot(out);
                 free(bstate);
             }
             CFRelease(sample);

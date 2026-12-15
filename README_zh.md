@@ -41,7 +41,7 @@
 - **环境变量变更**：v2 统一使用 `MACOS_SENSOR_` 前缀并将连字符映射为下划线（例如 `MACOS_SENSOR_LISTEN_ADDRESS`、`MACOS_SENSOR_METRICS_MODE`、`MACOS_SENSOR_CACHE_TTL`、`MACOS_SENSOR_PATTERN`），替代 v1 的无前缀变量。
 - **配置严格校验与快速失败**：不可读的显式 `--config` 文件以及错误类型字段（如非字符串 `listen-address`、非法端口、非法 `cache-ttl` 或布尔值）直接报错退出，绝不静默回退到通配监听地址或零值。
 - **Legacy 过渡模式（`--metrics-mode=legacy|both`）**：尽力平滑过渡并统一每族 `HELP`：
-  - *兼容 v1.1.1 既有契约*：供电轨、1-based 风扇转速（`sensor_fan_*_rpm{index="1"}`）、SMC 电池温度（`sensor_battery_celsius{index="1"|"2"|"3"}`，保持 v1 对 `TB0T`/`TB1T`/`TB2T` 的顺序与覆盖索引规则）及常用别名（`Airflow Left/Right`、`Battery Rail`）。
+  - *兼容 v1.1.1 既有契约*：供电轨、1-based 风扇转速（`sensor_fan_*_rpm{index="1"}`）、SMC 电池温度（`sensor_battery_celsius{index="1".."10"}`，在 Apple Silicon 与 Intel 机型上均保持 v1 对 `TB0T`–`TB9T` 的固定槽位与 `TB1T`/`TB2T` 覆盖索引规则）及常用别名（`Airflow Left/Right`、`Battery Rail`）。
   - *v2 legacy 扩展项*（基于 `AppleSmartBattery` 实测数据新增，v1.1.1 仅靠 SMC 电池组并未提供这些实测指标）：`sensor_battery_power_watt`、`sensor_battery_battery_temperature_celsius`、`sensor_battery_battery_charge`、`sensor_battery_battery_cycles`、`sensor_battery_battery_health`（仅在存在真实电池的笔记本输出）。
   - *有意省略项*：未验证的 SMC `BNum`/`BSIn`/`BATP` 标志位（`sensor_battery_battery_count`、`sensor_battery_battery_info`、`sensor_battery_battery_power`）、台式机虚假电池 0 值、`F%dSf` 标志位与跨架构异常传感器（Intel `59,701 °C`、Apple Silicon `4 °C`）；Apple Silicon `Tp*`/`Te*` 温度采用保留键名的中性命名。
 

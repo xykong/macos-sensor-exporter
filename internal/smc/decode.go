@@ -53,6 +53,27 @@ func IsNumericType(dataType string) bool {
 	}
 }
 
+// ExpectedScalarWidth returns the exact required byte width for supported AppleSMC scalar
+// numeric and flag types, or (0, false) for non-scalar/unsupported types.
+func ExpectedScalarWidth(dataType string) (uint32, bool) {
+	t := NormalizeType(dataType)
+	switch t {
+	case "ui8", "si8", "flag":
+		return 1, true
+	case "ui16", "si16":
+		return 2, true
+	case "flt", "ui32", "si32":
+		return 4, true
+	case "ioft":
+		return 8, true
+	default:
+		if _, ok := fixedPointTypes[t]; ok {
+			return 2, true
+		}
+		return 0, false
+	}
+}
+
 // NormalizeType strips trailing null and space padding from a 4-byte SMC type code.
 func NormalizeType(dataType string) string {
 	return strings.TrimRight(dataType, "\x00 ")

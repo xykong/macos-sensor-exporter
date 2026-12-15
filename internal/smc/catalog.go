@@ -233,6 +233,8 @@ func classifyIntelKey(meta KeyMeta, discoverAll bool) (KeySpec, bool) {
 			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "nand", Sensor: "drive_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Drive " + safeK}, true
 		case 'A':
 			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "ambient", Sensor: "ambient_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Ambient " + safeK}, true
+		case 'B':
+			return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "battery", Sensor: "battery_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Battery " + safeK}, true
 		default:
 			if discoverAll {
 				return KeySpec{Key: safeK, Category: model.CategoryTemperature, Group: "other", Sensor: "smc_" + lowerK, Unit: model.UnitCelsius, LegacyID: "Temperature " + safeK}, true

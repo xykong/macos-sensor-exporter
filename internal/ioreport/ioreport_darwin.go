@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	ioreportInitialBackoff = 15 * time.Second
-	ioreportMaxBackoff     = 5 * time.Minute
-	ioreportMinPowerDtSec  = 0.05
-	ioreportMaxPowerDtSec  = 300.0
-	ioreportStaleExpiry    = 10 * time.Minute
+	ioreportInitialBackoff    = 15 * time.Second
+	ioreportMaxBackoff        = 5 * time.Minute
+	ioreportMinPowerDtSec     = 0.05
+	ioreportMaxPowerDtSec     = 300.0
+	ioreportStaleExpiry       = 10 * time.Minute
+	ioreportMaxKnownAmbiguous = 2048
 )
 
 type channelBaseline struct {
@@ -79,15 +80,18 @@ type Collector struct {
 	gpuReopenBackoff    time.Duration
 	nextGPUReopenAt     time.Time
 
-	baselines      map[uint64]channelBaseline
-	hasPrevCLTM    bool
-	prevCLTMLayout uint64
-	prevCLTMTicks  uint64
+	baselines          map[uint64]channelBaseline
+	knownAmbiguous     map[uint64]struct{}
+	ambiguousSaturated bool
+	hasPrevCLTM        bool
+	prevCLTMLayout     uint64
+	prevCLTMTicks      uint64
 }
 
 func NewCollector() *Collector {
 	return &Collector{
-		baselines: make(map[uint64]channelBaseline),
+		baselines:      make(map[uint64]channelBaseline),
+		knownAmbiguous: make(map[uint64]struct{}),
 	}
 }
 
@@ -109,6 +113,8 @@ func (c *Collector) resetHandleLocked() {
 		c.handle = nil
 	}
 	clear(c.baselines)
+	clear(c.knownAmbiguous)
+	c.ambiguousSaturated = false
 	c.hasPrevCLTM = false
 	c.prevCLTMLayout = 0
 	c.prevCLTMTicks = 0
@@ -147,6 +153,8 @@ func (c *Collector) evaluateGroupHealthLocked(
 				reopenEnergy()
 			}
 			clear(c.baselines)
+			clear(c.knownAmbiguous)
+			c.ambiguousSaturated = false
 			c.energyConsecFails = 0
 			c.energyReopenBackoff = advanceBackoff(c.energyReopenBackoff)
 			c.nextEnergyReopenAt = now.Add(c.energyReopenBackoff)
@@ -261,18 +269,6 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		return 0, fmt.Errorf("libIOReport sample failed")
 	}
 
-	// Require usable observations (not just an empty non-NULL dict) before resetting group failures.
-	energyUsable := raw.energy_sample_ok != 0 && (raw.energy_count > 0 || raw.reset_count > 0 || raw.reset_overflow != 0 || raw.energy_overflow > 0)
-	gpuUsable := raw.gpu_sample_ok != 0 && (raw.has_uv_warn_instances != 0 || raw.has_uv_warn_active != 0 || raw.has_cltm != 0)
-
-	c.evaluateGroupHealthLocked(
-		sampleTime,
-		raw.energy_subscribed != 0, energyUsable,
-		raw.gpu_subscribed != 0, gpuUsable,
-		func() { C.mse_ioreport_reopen_energy(c.handle) },
-		func() { C.mse_ioreport_reopen_gpu(c.handle) },
-	)
-
 	var samples []rawEnergySample
 	if raw.energy_sample_ok != 0 {
 		n := int(raw.energy_count)
@@ -316,23 +312,57 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 		}
 	}
 
-	// Always apply resets and baseline updates first.
-	data := c.processSampleLocked(
-		sampleTime, samples, resetHashes,
-		raw.reset_overflow != 0,
-		th,
-		uint64(raw.energy_overflow),
-		raw.energy_overflow_saturated != 0,
+	data, err := c.finishSampleLocked(
+		sampleTime,
+		raw.energy_subscribed != 0, raw.energy_sample_ok != 0,
+		raw.gpu_subscribed != 0, raw.gpu_sample_ok != 0,
+		samples, resetHashes, raw.reset_overflow != 0,
+		th, uint64(raw.energy_overflow), raw.energy_overflow_saturated != 0,
+		func() { C.mse_ioreport_reopen_energy(c.handle) },
+		func() { C.mse_ioreport_reopen_gpu(c.handle) },
 	)
 	snap.IOReport = data
+	return 0, err
+}
 
-	// Fail explicitly when neither Energy Model nor GPU Stats produced any usable observations
-	// (preventing silent success=1 on empty non-NULL sample dicts while preserving legitimate
-	// zero-reset scrapes and single-group availability).
+// finishSampleLocked applies resets, ambiguity filtering, and normalization FIRST, then
+// evaluates group health and Collect return status strictly from surviving usable observations
+// (preventing filtered-to-empty samples from silently reporting success=1).
+func (c *Collector) finishSampleLocked(
+	sampleTime time.Time,
+	energySubscribed, energySampleOK bool,
+	gpuSubscribed, gpuSampleOK bool,
+	samples []rawEnergySample,
+	resetHashes []uint64,
+	resetOverflow bool,
+	th rawThrottleSample,
+	overflowCount uint64,
+	overflowSaturated bool,
+	reopenEnergy func(),
+	reopenGPU func(),
+) (model.IOReportData, error) {
+	data := c.processSampleLocked(
+		sampleTime, samples, resetHashes,
+		resetOverflow, th,
+		overflowCount, overflowSaturated,
+	)
+
+	hasVerifiedResets := energySampleOK && (len(resetHashes) > 0 || resetOverflow)
+	energyUsable := energySampleOK && (len(data.Energy) > 0 || hasVerifiedResets || overflowCount > 0)
+	gpuUsable := gpuSampleOK && data.Throttle.Available
+
+	c.evaluateGroupHealthLocked(
+		sampleTime,
+		energySubscribed, energyUsable,
+		gpuSubscribed, gpuUsable,
+		reopenEnergy, reopenGPU,
+	)
+
 	if !energyUsable && !gpuUsable {
-		return 0, fmt.Errorf("libIOReport returned no usable Energy Model or GPU Stats observations")
+		data.Available = false
+		return data, fmt.Errorf("libIOReport returned no usable Energy Model or GPU Stats observations")
 	}
-	return 0, nil
+	return data, nil
 }
 
 // processSampleLocked updates per-channel baselines, invalidates zero-reset or reset-overflow
@@ -396,9 +426,21 @@ func (c *Collector) processSampleLocked(
 		joules    float64
 	}
 
-	// Detect any anonymous-ID collisions (driverID==0 && channelID==0 sharing idHash) even
-	// when processSampleLocked is called directly with synthetic samples.
-	ambiguousHashes := make(map[uint64]struct{})
+	// Detect and persist proven anonymous-ID collisions (driverID==0 && channelID==0 sharing
+	// idHash) for the lifetime of this subscription (bounded by ioreportMaxKnownAmbiguous) so
+	// alternating visibility across scrapes can never derive cross-source power (R15).
+	recordKnownAmbiguous := func(idHash uint64) {
+		if _, exists := c.knownAmbiguous[idHash]; exists {
+			return
+		}
+		if len(c.knownAmbiguous) < ioreportMaxKnownAmbiguous {
+			c.knownAmbiguous[idHash] = struct{}{}
+		} else {
+			c.ambiguousSaturated = true
+		}
+	}
+
+	scrapeAmbiguous := make(map[uint64]struct{})
 	seenAnon := make(map[uint64]struct{})
 	for _, s := range samples {
 		idHash := s.idHash
@@ -406,18 +448,22 @@ func (c *Collector) processSampleLocked(
 			idHash = channelHashGo(s.driverID, s.channelID, s.subgroup, s.channel, s.unit)
 		}
 		if s.ambiguous {
-			ambiguousHashes[idHash] = struct{}{}
+			scrapeAmbiguous[idHash] = struct{}{}
+			if s.driverID == 0 && s.channelID == 0 && !resetOverflow {
+				recordKnownAmbiguous(idHash)
+			}
 			continue
 		}
 		if s.driverID == 0 && s.channelID == 0 {
 			if _, dup := seenAnon[idHash]; dup {
-				ambiguousHashes[idHash] = struct{}{}
+				scrapeAmbiguous[idHash] = struct{}{}
+				recordKnownAmbiguous(idHash)
 			} else {
 				seenAnon[idHash] = struct{}{}
 			}
 		}
 	}
-	for idHash := range ambiguousHashes {
+	for idHash := range scrapeAmbiguous {
 		delete(c.baselines, idHash)
 	}
 
@@ -436,8 +482,18 @@ func (c *Collector) processSampleLocked(
 		if idHash == 0 {
 			idHash = channelHashGo(s.driverID, s.channelID, s.subgroup, s.channel, s.unit)
 		}
-		if _, amb := ambiguousHashes[idHash]; amb {
+		if _, amb := scrapeAmbiguous[idHash]; amb {
 			continue
+		}
+		if s.driverID == 0 && s.channelID == 0 {
+			if resetOverflow || c.ambiguousSaturated {
+				delete(c.baselines, idHash)
+				continue
+			}
+			if _, known := c.knownAmbiguous[idHash]; known {
+				delete(c.baselines, idHash)
+				continue
+			}
 		}
 		if _, dup := seenHash[idHash]; dup {
 			continue
@@ -577,6 +633,7 @@ func replayCBudget(items []rawBudgetItem) (channels []string, ambiguousFlags []b
 		C.free(unsafe.Pointer(cch))
 		C.free(unsafe.Pointer(cun))
 	}
+	C.mse_ioreport_finalize_energy_snapshot(snap)
 	for i := range int(snap.energy_count) {
 		channels = append(channels, C.GoString(&snap.energy[i].channel[0]))
 		ambiguousFlags = append(ambiguousFlags, snap.energy[i].ambiguous != 0)

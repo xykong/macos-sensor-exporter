@@ -66,11 +66,29 @@ func NewCollector(discoverAll bool) *Collector {
 func (c *Collector) Name() string         { return "smc" }
 func (c *Collector) DefaultEnabled() bool { return true }
 
-// classifyMetaReply separates valid metadata (ok=true), explicitly unsupported keys
-// (0x84 kSMCKeyNotFound on unknown keys -> ok=false, metaErr=false), and abnormal
-// SMC/transport failures (non-KERN_SUCCESS, any non-0x84 non-zero SMC result, or
-// zero-sized/error reply on a previously verified known key -> metaErr=true).
-func classifyMetaReply(krOK bool, smcRes uint8, dataSize uint32, isKnown bool) (ok bool, metaErr bool) {
+// isConsumedFanKey reports whether a 4-byte AppleSMC key is an actual fan key consumed by
+// collectFans (FNum, Ftst, or F<0-9><Ac|Mn|Mx|Tg|Md|md> — strictly bounded to <= 62 keys).
+func isConsumedFanKey(k string) bool {
+	if k == "FNum" || k == "Ftst" {
+		return true
+	}
+	if len(k) != 4 || k[0] != 'F' || k[1] < '0' || k[1] > '9' {
+		return false
+	}
+	switch k[2:] {
+	case "Ac", "Mn", "Mx", "Tg", "Md", "md":
+		return true
+	default:
+		return false
+	}
+}
+
+// classifyMetaReply separates valid decodable scalar metadata (ok=true), explicitly unsupported
+// keys (0x84 kSMCKeyNotFound or non-scalar types on unknown keys -> ok=false, metaErr=false),
+// and abnormal SMC/transport/width failures (non-KERN_SUCCESS, non-0x84 SMC status, out-of-bounds
+// width >32, scalar width mismatch such as flt with size 1 or 33, or invalid reply on a previously
+// known key -> metaErr=true).
+func classifyMetaReply(krOK bool, smcRes uint8, dataType string, dataSize uint32, isKnown bool) (ok bool, metaErr bool) {
 	if !krOK {
 		return false, true
 	}
@@ -80,17 +98,27 @@ func classifyMetaReply(krOK bool, smcRes uint8, dataSize uint32, isKnown bool) (
 		}
 		return false, true
 	}
-	if dataSize == 0 {
+	if dataSize == 0 || dataSize > 32 {
+		if isKnown || dataSize > 32 {
+			return false, true
+		}
+		return false, false
+	}
+	wantSize, scalarType := ExpectedScalarWidth(dataType)
+	if !scalarType {
 		if isKnown {
 			return false, true
 		}
 		return false, false
 	}
+	if dataSize != wantSize {
+		return false, true
+	}
 	return true, false
 }
 
 // readMeta separates kernel/abnormal SMC metadata errors (metaErr=true) from confirmed
-// absent keys (metaErr=false, ok=false).
+// absent or non-scalar keys (metaErr=false, ok=false).
 func readMeta(conn C.io_connect_t, key string, isKnown bool) (meta KeyMeta, ok bool, metaErr bool) {
 	if len(key) != 4 {
 		return KeyMeta{}, false, false
@@ -102,13 +130,14 @@ func readMeta(conn C.io_connect_t, key string, isKnown bool) (meta KeyMeta, ok b
 	var cmeta C.mse_smc_key_meta_t
 	var smcRes C.uint8_t
 	kr := C.mse_smc_read_key_info(conn, &ckey[0], &cmeta, &smcRes)
-	ok, metaErr = classifyMetaReply(kr == C.KERN_SUCCESS, uint8(smcRes), uint32(cmeta.data_size), isKnown)
+	dt := NormalizeType(C.GoString(&cmeta.data_type[0]))
+	ok, metaErr = classifyMetaReply(kr == C.KERN_SUCCESS, uint8(smcRes), dt, uint32(cmeta.data_size), isKnown)
 	if !ok {
 		return KeyMeta{}, false, metaErr
 	}
 	return KeyMeta{
 		Key:      key,
-		DataType: NormalizeType(C.GoString(&cmeta.data_type[0])),
+		DataType: dt,
 		DataSize: uint32(cmeta.data_size),
 	}, true, false
 }
@@ -129,12 +158,20 @@ func readRawBytes(conn C.io_connect_t, meta KeyMeta) ([]byte, bool) {
 	return C.GoBytes(unsafe.Pointer(&cval.bytes[0]), C.int(cval.data_size)), true
 }
 
+func (c *Collector) hasUsableInventoryLocked() bool {
+	if len(c.entries) > 0 {
+		return true
+	}
+	_, hasFNum := c.fanMetas["FNum"]
+	return hasFNum
+}
+
 func (c *Collector) shouldRunDiscoveryLocked(now time.Time) bool {
 	if !c.nextRediscoverAt.IsZero() && now.Before(c.nextRediscoverAt) {
 		// Honor scheduled backoff even when inventory is empty (prevents hammering #KEY on every scrape).
 		return false
 	}
-	if len(c.entries) == 0 && len(c.fanMetas) == 0 {
+	if !c.hasUsableInventoryLocked() {
 		return true
 	}
 	if c.nextRediscoverAt.IsZero() {
@@ -153,14 +190,26 @@ func (c *Collector) applyDiscoveryResultLocked(
 	metaErrors int,
 	now time.Time,
 ) error {
+	// Keep only actually consumed fan keys (FNum, Ftst, F<0-9><Ac|Mn|Mx|Tg|Md|md>) so fanMetas
+	// stays strictly bounded (<= 62 entries) even under crafted partial scans.
+	filteredFans := make(map[string]KeyMeta, len(newFans))
+	for k, v := range newFans {
+		if isConsumedFanKey(k) {
+			filteredFans[k] = v
+		}
+	}
+
 	// A truncated scan or any index/metadata transport error is NEVER marked complete.
 	complete := !truncated && indexErrors == 0 && metaErrors == 0 && len(newEntries) > 0
+	_, newHasFNum := filteredFans["FNum"]
 
-	if len(newEntries) == 0 && len(newFans) == 0 {
+	if len(newEntries) == 0 && !newHasFNum {
+		// Preserve any valid fan sub-keys into fanMetas only if a prior usable inventory exists;
+		// never treat fan sub-keys without FNum as a usable standalone inventory (R02a).
 		c.discoveryComplete = false
 		c.scheduleIncompleteRetryLocked(now)
-		if len(c.entries) == 0 && len(c.fanMetas) == 0 {
-			return fmt.Errorf("AppleSMC discovery yielded 0 usable sensor keys (indexErrors=%d metaErrors=%d)", indexErrors, metaErrors)
+		if !c.hasUsableInventoryLocked() {
+			return fmt.Errorf("AppleSMC discovery yielded 0 usable sensor keys or FNum (indexErrors=%d metaErrors=%d)", indexErrors, metaErrors)
 		}
 		return nil
 	}
@@ -175,7 +224,7 @@ func (c *Collector) applyDiscoveryResultLocked(
 			mergedTruncated = true
 		}
 		c.entries = newEntries
-		c.fanMetas = newFans
+		c.fanMetas = filteredFans
 	} else {
 		// Bounded union-merge by key identity: prefer the most recently observed keys
 		// (newEntries) first, then retain prior verified keys up to maxDiscoveredSMCKeys
@@ -225,9 +274,9 @@ func (c *Collector) applyDiscoveryResultLocked(
 		c.entries = merged
 
 		if c.fanMetas == nil {
-			c.fanMetas = make(map[string]KeyMeta, len(newFans))
+			c.fanMetas = make(map[string]KeyMeta, len(filteredFans))
 		}
-		for k, v := range newFans {
+		for k, v := range filteredFans {
 			c.fanMetas[k] = v
 		}
 	}
@@ -261,7 +310,7 @@ func (c *Collector) scheduleIncompleteRetryLocked(now time.Time) {
 
 func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, fam platform.Family, now time.Time) error {
 	if !c.shouldRunDiscoveryLocked(now) {
-		if len(c.entries) == 0 && len(c.fanMetas) == 0 {
+		if !c.hasUsableInventoryLocked() {
 			return fmt.Errorf("AppleSMC sensor inventory unavailable (next discovery retry in %s)",
 				c.nextRediscoverAt.Sub(now).Round(time.Second))
 		}
@@ -275,7 +324,7 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 	if kr := C.mse_smc_read_key_count(conn, &keyCount); kr != C.KERN_SUCCESS {
 		c.discoveryComplete = false
 		c.scheduleIncompleteRetryLocked(now)
-		if len(c.entries) > 0 || len(c.fanMetas) > 0 {
+		if c.hasUsableInventoryLocked() {
 			// Retain last-good inventory when a periodic refresh hits a transient #KEY failure.
 			return nil
 		}
@@ -284,7 +333,7 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 	if keyCount == 0 {
 		c.discoveryComplete = false
 		c.scheduleIncompleteRetryLocked(now)
-		if len(c.entries) > 0 || len(c.fanMetas) > 0 {
+		if c.hasUsableInventoryLocked() {
 			return nil
 		}
 		return fmt.Errorf("AppleSMC reported 0 keys; retrying on next scrape")
@@ -335,10 +384,10 @@ func (c *Collector) ensureDiscovered(ctx context.Context, conn C.io_connect_t, f
 		seen[k] = struct{}{}
 		_, isKnown := knownKeys[k]
 
-		// Only inspect metadata for candidate sensor prefixes (T, P, V, I, F).
+		// Only inspect metadata for candidate sensor prefixes (T, P, V, I) and consumed fan keys.
 		switch k[0] {
 		case 'F':
-			if k == "FNum" || k == "Ftst" || (k[1] >= '0' && k[1] <= '9') {
+			if isConsumedFanKey(k) {
 				meta, ok, mErr := readMeta(conn, k, isKnown)
 				if mErr {
 					metaErrors++
@@ -386,8 +435,8 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 	if err := c.ensureDiscovered(ctx, conn, fam, now); err != nil {
 		return 0, err
 	}
-	if len(c.entries) == 0 && len(c.fanMetas) == 0 {
-		return 0, fmt.Errorf("AppleSMC has no usable sensor or fan inventory")
+	if !c.hasUsableInventoryLocked() {
+		return 0, fmt.Errorf("AppleSMC has no usable sensor or FNum inventory")
 	}
 	if c.truncated {
 		snap.SMCTrunc = true
@@ -454,11 +503,15 @@ func (c *Collector) Collect(ctx context.Context, snap *model.Snapshot) (uint64, 
 			// Preserve existing incomplete-scan backoff instead of forcing a full rescan every two scrapes.
 			c.consecutiveDegradedFails = 0
 		}
-		if len(c.entries) > 0 && validDecoded == 0 {
-			return dropped, fmt.Errorf("all %d AppleSMC sensor reads failed or decoded invalid", len(c.entries))
-		}
 	} else {
 		c.consecutiveDegradedFails = 0
+	}
+
+	// Never report success when an SMC scrape produced 0 valid sensor readings AND no readable
+	// FNum/fan telemetry (e.g., fan sub-keys without FNum or failed FNum read on a fan-only inventory).
+	// Explicitly reading FNum=0 sets snap.HasFanCount=true and remains a valid observation.
+	if validDecoded == 0 && !snap.HasFanCount && len(snap.Fans) == 0 {
+		return dropped, fmt.Errorf("AppleSMC scrape yielded 0 readable sensor or fan observations (entries=%d)", len(c.entries))
 	}
 
 	return dropped, nil

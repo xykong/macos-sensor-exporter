@@ -583,8 +583,15 @@ func TestExpiredFlightUnderLockContentionNeverPublishesToCache(t *testing.T) {
 }
 
 // TestLegacyBatteryTemperatureV1OverrideContract verifies P2 R04:
-// exact v1.1.1 TB0T/TB1T/TB2T sequential+override indexing across all three availability cases.
+// exact v1.1.1 fixed-slot TB0T..TB9T + TB1T/TB2T override indexing across EVERY sparse subset
+// plus TB3T..TB9T (never renumbering sparse keys).
 func TestLegacyBatteryTemperatureV1OverrideContract(t *testing.T) {
+	mk := func(k string, v float64) model.Reading {
+		return model.Reading{
+			Category: model.CategoryTemperature, Source: "smc", Group: "battery",
+			Sensor: "battery_" + strings.ToLower(k), Key: k, Value: v, Unit: model.UnitCelsius,
+		}
+	}
 	cases := []struct {
 		name      string
 		readings  []model.Reading
@@ -592,38 +599,52 @@ func TestLegacyBatteryTemperatureV1OverrideContract(t *testing.T) {
 		forbid    []string
 	}{
 		{
-			name: "only_TB0T",
-			readings: []model.Reading{
-				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb0t", Key: "TB0T", Value: 34.0, Unit: model.UnitCelsius, LegacyID: "Battery"},
-			},
+			name:      "only_TB0T",
+			readings:  []model.Reading{mk("TB0T", 34)},
 			wantLines: []string{`sensor_battery_celsius{index="1"} 34`},
 			forbid:    []string{"sensor_temperature_battery_celsius", `index="2"`, `index="3"`},
 		},
 		{
-			name: "TB0T_and_TB1T_missing_TB2T",
-			readings: []model.Reading{
-				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb0t", Key: "TB0T", Value: 34.0, Unit: model.UnitCelsius, LegacyID: "Battery"},
-				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb1t", Key: "TB1T", Value: 35.0, Unit: model.UnitCelsius, LegacyID: "Battery 1"},
-			},
-			wantLines: []string{
-				`sensor_battery_celsius{index="1"} 35`,
-				`sensor_battery_celsius{index="2"} 35`,
-			},
-			forbid: []string{"sensor_temperature_battery_celsius", `index="3"`},
+			name:      "only_TB1T",
+			readings:  []model.Reading{mk("TB1T", 35)},
+			wantLines: []string{`sensor_battery_celsius{index="1"} 35`, `sensor_battery_celsius{index="2"} 35`},
+			forbid:    []string{"sensor_temperature_battery_celsius", `index="3"`},
 		},
 		{
-			name: "all_three_TB0T_TB1T_TB2T",
-			readings: []model.Reading{
-				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb0t", Key: "TB0T", Value: 34.0, Unit: model.UnitCelsius, LegacyID: "Battery"},
-				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb1t", Key: "TB1T", Value: 35.0, Unit: model.UnitCelsius, LegacyID: "Battery 1"},
-				{Category: model.CategoryTemperature, Source: "smc", Group: "battery", Sensor: "battery_tb2t", Key: "TB2T", Value: 36.0, Unit: model.UnitCelsius, LegacyID: "Battery 2"},
-			},
-			wantLines: []string{
-				`sensor_battery_celsius{index="1"} 35`,
-				`sensor_battery_celsius{index="2"} 36`,
-				`sensor_battery_celsius{index="3"} 36`,
-			},
-			forbid: []string{"sensor_temperature_battery_celsius"},
+			name:      "only_TB2T",
+			readings:  []model.Reading{mk("TB2T", 36)},
+			wantLines: []string{`sensor_battery_celsius{index="2"} 36`, `sensor_battery_celsius{index="3"} 36`},
+			forbid:    []string{"sensor_temperature_battery_celsius", `index="1"`},
+		},
+		{
+			name:      "TB0T_and_TB1T",
+			readings:  []model.Reading{mk("TB0T", 34), mk("TB1T", 35)},
+			wantLines: []string{`sensor_battery_celsius{index="1"} 35`, `sensor_battery_celsius{index="2"} 35`},
+			forbid:    []string{"sensor_temperature_battery_celsius", `index="3"`},
+		},
+		{
+			name:      "TB0T_and_TB2T_sparse",
+			readings:  []model.Reading{mk("TB0T", 34), mk("TB2T", 36)},
+			wantLines: []string{`sensor_battery_celsius{index="1"} 34`, `sensor_battery_celsius{index="2"} 36`, `sensor_battery_celsius{index="3"} 36`},
+			forbid:    []string{"sensor_temperature_battery_celsius"},
+		},
+		{
+			name:      "TB1T_and_TB2T_sparse",
+			readings:  []model.Reading{mk("TB1T", 35), mk("TB2T", 36)},
+			wantLines: []string{`sensor_battery_celsius{index="1"} 35`, `sensor_battery_celsius{index="2"} 36`, `sensor_battery_celsius{index="3"} 36`},
+			forbid:    []string{"sensor_temperature_battery_celsius"},
+		},
+		{
+			name:      "all_three_TB0T_TB1T_TB2T",
+			readings:  []model.Reading{mk("TB0T", 34), mk("TB1T", 35), mk("TB2T", 36)},
+			wantLines: []string{`sensor_battery_celsius{index="1"} 35`, `sensor_battery_celsius{index="2"} 36`, `sensor_battery_celsius{index="3"} 36`},
+			forbid:    []string{"sensor_temperature_battery_celsius"},
+		},
+		{
+			name:      "TB3T_and_TB9T_fixed_slots_4_and_10",
+			readings:  []model.Reading{mk("TB3T", 37), mk("TB9T", 38)},
+			wantLines: []string{`sensor_battery_celsius{index="4"} 37`, `sensor_battery_celsius{index="10"} 38`},
+			forbid:    []string{"sensor_battery_tbt_celsius", `index="1"`, `index="2"`, `index="3"`},
 		},
 	}
 

@@ -125,16 +125,17 @@ func emitLegacy(ch chan<- prometheus.Metric, snap *model.Snapshot) int {
 		}
 	}
 
-	// Collect SMC TB0T/TB1T/TB2T battery temperature readings separately to preserve the
-	// exact v1.1.1 wildcard + explicit override index contract:
-	//   1) Readable keys in order [TB0T, TB1T, TB2T] populate 1-based indices 1, 2, 3.
-	//   2) Readable TB1T overwrites index 1; readable TB2T overwrites index 2.
-	tbVals := make(map[string]float64, 3)
+	// Collect SMC TB0T..TB9T battery temperature readings separately to preserve the exact
+	// v1.1.1 fixed wildcard slot + explicit override index contract:
+	//   1) Readable TB<d>T (d=0..9) populates fixed 1-based slot d+1 (1..10) without renumbering.
+	//   2) Readable TB1T overwrites slot 1; readable TB2T overwrites slot 2.
+	tbVals := make(map[int]float64, 10)
 
 	for _, r := range snap.Readings {
 		if r.Source == "smc" && r.Category == model.CategoryTemperature &&
-			(r.Key == "TB0T" || r.Key == "TB1T" || r.Key == "TB2T") {
-			tbVals[r.Key] = r.Value
+			len(r.Key) == 4 && r.Key[0] == 'T' && r.Key[1] == 'B' &&
+			r.Key[2] >= '0' && r.Key[2] <= '9' && r.Key[3] == 'T' {
+			tbVals[int(r.Key[2]-'0')] = r.Value
 			continue
 		}
 		descText := r.LegacyID
@@ -146,21 +147,19 @@ func emitLegacy(ch chan<- prometheus.Metric, snap *model.Snapshot) int {
 	}
 
 	if len(tbVals) > 0 {
-		seq := 0
-		batIdxVals := make(map[int]float64, 3)
-		for _, k := range []string{"TB0T", "TB1T", "TB2T"} {
-			if val, ok := tbVals[k]; ok {
-				seq++
-				batIdxVals[seq] = val
+		batIdxVals := make(map[int]float64, 10)
+		for d := range 10 {
+			if val, ok := tbVals[d]; ok {
+				batIdxVals[d+1] = val
 			}
 		}
-		if val, ok := tbVals["TB1T"]; ok {
+		if val, ok := tbVals[1]; ok {
 			batIdxVals[1] = val
 		}
-		if val, ok := tbVals["TB2T"]; ok {
+		if val, ok := tbVals[2]; ok {
 			batIdxVals[2] = val
 		}
-		for idx := 1; idx <= 3; idx++ {
+		for idx := 1; idx <= 10; idx++ {
 			if val, ok := batIdxVals[idx]; ok {
 				name, help, idxStr := legacyMetricMeta(model.CategoryTemperature, fmt.Sprintf("Battery %d", idx))
 				emitOne(name, help, idxStr, fmt.Sprintf("TB%dT", idx-1), val)

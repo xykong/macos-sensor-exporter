@@ -187,6 +187,13 @@ func TestGoldenReplayAppleSiliconM4M5AndV1Aliases(t *testing.T) {
 	if tb0.LegacyID != "Battery" || tb1.LegacyID != "Battery 1" || tb2.LegacyID != "Battery 2" {
 		t.Fatalf("R04 TB* legacy IDs mismatch: TB0T=%q TB1T=%q TB2T=%q", tb0.LegacyID, tb1.LegacyID, tb2.LegacyID)
 	}
+	// Intel default classification must also include TB0T..TB9T (R04).
+	for _, k := range []string{"TB0T", "TB1T", "TB3T", "TB9T"} {
+		spec, ok := ClassifyKey(KeyMeta{Key: k, DataType: "sp78", DataSize: 2}, platform.FamilyIntel, false)
+		if !ok || spec.Group != "battery" || spec.Category != model.CategoryTemperature {
+			t.Fatalf("R04 violation: Intel default catalog missed %s: ok=%v spec=%+v", k, ok, spec)
+		}
+	}
 
 	if ok, reason := model.ValidateReading(model.CategoryFan, 0.0); !ok {
 		t.Fatalf("fan 0 RPM must be accepted, got rejected (%s)", reason)
@@ -253,34 +260,48 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 		t.Fatalf("R02 violation: truncated scan must not set discoveryComplete=true")
 	}
 
-	// 5. Empty inventory MUST honor scheduled backoff AND return an error during backoff (R02a).
+	// 5. Empty inventory OR fan-subkey-only (F0Ac without FNum) MUST honor backoff AND return error (R02a).
 	emptyCol := NewCollector(false)
-	if err := emptyCol.applyDiscoveryResultLocked(nil, nil, false, 1, 0, t0); err == nil {
-		t.Fatalf("R02a violation: empty discovery with indexErrors=1 must return error")
+	if err := emptyCol.applyDiscoveryResultLocked(nil, map[string]KeyMeta{"F0Ac": {Key: "F0Ac", DataType: "fpe2", DataSize: 2}}, false, 1, 0, t0); err == nil {
+		t.Fatalf("R02a violation: fan-subkey-only discovery without FNum must return error")
 	}
 	if emptyCol.shouldRunDiscoveryLocked(t0.Add(5 * time.Second)) {
 		t.Fatalf("R02 violation: empty inventory bypassed scheduled backoff")
 	}
 	if err := emptyCol.ensureDiscovered(context.Background(), 0, platform.FamilyM5, t0.Add(5*time.Second)); err == nil {
-		t.Fatalf("R02a violation: empty inventory during backoff returned nil instead of error")
+		t.Fatalf("R02a violation: fan-subkey-only inventory during backoff returned nil instead of error")
 	}
 	if !emptyCol.shouldRunDiscoveryLocked(t0.Add(20 * time.Second)) {
 		t.Fatalf("empty inventory should retry once backoff elapses")
 	}
 
-	// 6. R02b: Abnormal SMC metadata status (e.g. 0x85) or zero size on known key counts as metaErr
-	// so partial refresh retains known TB1T instead of dropping it with complete=true.
-	if ok, mErr := classifyMetaReply(true, 0x84, 0, false); ok || mErr {
+	// 6. R02b: Abnormal SMC metadata status (0x85), zero/oversized width, or scalar width mismatch
+	// (e.g. flt with size 1 or 33) counts as metaErr so known TB1T metadata is never overwritten.
+	if ok, mErr := classifyMetaReply(true, 0x84, "", 0, false); ok || mErr {
 		t.Fatalf("unknown key 0x84 should be normal absence: ok=%v mErr=%v", ok, mErr)
 	}
-	if ok, mErr := classifyMetaReply(true, 0x85, 0, true); ok || !mErr {
+	if ok, mErr := classifyMetaReply(true, 0, "ch8*", 8, false); ok || mErr {
+		t.Fatalf("unknown non-scalar ch8* key should be ignored without metaErr: ok=%v mErr=%v", ok, mErr)
+	}
+	if ok, mErr := classifyMetaReply(true, 0, "ch8*", 8, true); ok || !mErr {
+		t.Fatalf("known key changing to non-scalar ch8* must be metaErr=true: ok=%v mErr=%v", ok, mErr)
+	}
+	if ok, mErr := classifyMetaReply(true, 0x85, "flt", 4, true); ok || !mErr {
 		t.Fatalf("R02b violation: known key status 0x85 must be metaErr=true: ok=%v mErr=%v", ok, mErr)
 	}
-	if ok, mErr := classifyMetaReply(true, 0x85, 0, false); ok || !mErr {
-		t.Fatalf("R02b violation: non-0x84 non-zero status 0x85 must be metaErr=true: ok=%v mErr=%v", ok, mErr)
-	}
-	if ok, mErr := classifyMetaReply(true, 0, 0, true); ok || !mErr {
+	if ok, mErr := classifyMetaReply(true, 0, "flt", 0, true); ok || !mErr {
 		t.Fatalf("R02b violation: known key zero dataSize must be metaErr=true: ok=%v mErr=%v", ok, mErr)
+	}
+	for _, badSize := range []uint32{1, 2, 8, 33} {
+		if ok, mErr := classifyMetaReply(true, 0, "flt", badSize, true); ok || !mErr {
+			t.Fatalf("R02b violation: flt with invalid width %d must be metaErr=true: ok=%v mErr=%v", badSize, ok, mErr)
+		}
+		if ok, mErr := classifyMetaReply(true, 0, "flt", badSize, false); ok || !mErr {
+			t.Fatalf("R02b violation: unknown flt with invalid width %d must be metaErr=true: ok=%v mErr=%v", badSize, ok, mErr)
+		}
+	}
+	if ok, mErr := classifyMetaReply(true, 0, "flt", 4, true); !ok || mErr {
+		t.Fatalf("valid flt width 4 failed: ok=%v mErr=%v", ok, mErr)
 	}
 
 	colTB := NewCollector(false)
@@ -299,19 +320,33 @@ func TestSMCPartialDiscoveryRetainsRichestAndSchedulesRetry(t *testing.T) {
 		t.Fatalf("R02b violation: known TB1T lost or marked complete on metaErrors=1: complete=%v len=%d", colTB.discoveryComplete, len(colTB.entries))
 	}
 
-	// 7. R02c: Union-merging two disjoint 8192-key truncated scans MUST stay capped at maxDiscoveredSMCKeys.
+	// 7. R02c: Union-merging two disjoint 8192-key truncated scans MUST stay capped at maxDiscoveredSMCKeys,
+	// AND fanMetas MUST filter strictly to consumed fan keys (never accumulating thousands of F0xx/F1xx keys).
 	colCap := NewCollector(false)
 	batchA := make([]discoveredEntry, maxDiscoveredSMCKeys)
 	batchB := make([]discoveredEntry, maxDiscoveredSMCKeys)
+	fansA := make(map[string]KeyMeta, 500)
+	fansB := make(map[string]KeyMeta, 500)
+	fansA["FNum"] = KeyMeta{Key: "FNum", DataType: "ui8", DataSize: 1}
+	fansA["F0Ac"] = KeyMeta{Key: "F0Ac", DataType: "fpe2", DataSize: 2}
+	for i := range 256 {
+		kA := fmt.Sprintf("F0%02x", i)
+		kB := fmt.Sprintf("F1%02x", i)
+		fansA[kA] = KeyMeta{Key: kA, DataType: "ui8", DataSize: 1}
+		fansB[kB] = KeyMeta{Key: kB, DataType: "ui8", DataSize: 1}
+	}
 	for i := range maxDiscoveredSMCKeys {
 		batchA[i] = discoveredEntry{meta: KeyMeta{Key: fmt.Sprintf("A%03d", i), DataType: "flt", DataSize: 4}}
 		batchB[i] = discoveredEntry{meta: KeyMeta{Key: fmt.Sprintf("B%03d", i), DataType: "flt", DataSize: 4}}
 	}
-	_ = colCap.applyDiscoveryResultLocked(batchA, nil, true, 0, 0, t0)
-	_ = colCap.applyDiscoveryResultLocked(batchB, nil, true, 0, 0, t0.Add(20*time.Second))
+	_ = colCap.applyDiscoveryResultLocked(batchA, fansA, true, 0, 0, t0)
+	_ = colCap.applyDiscoveryResultLocked(batchB, fansB, true, 0, 0, t0.Add(20*time.Second))
 	if len(colCap.entries) != maxDiscoveredSMCKeys || !colCap.truncated || colCap.discoveryComplete {
 		t.Fatalf("R02c violation: merged inventory must stay capped at %d with truncated=true, got len=%d trunc=%v complete=%v",
 			maxDiscoveredSMCKeys, len(colCap.entries), colCap.truncated, colCap.discoveryComplete)
+	}
+	if len(colCap.fanMetas) != 2 {
+		t.Fatalf("R02c violation: fanMetas retained unconsumed F0xx/F1xx keys: len=%d (want 2: FNum+F0Ac)", len(colCap.fanMetas))
 	}
 }
 
