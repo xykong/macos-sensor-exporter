@@ -3,30 +3,33 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'  # 当推送 v* 格式的 tag 时触发，例如 v1.0.0, v2.1.3
+      - 'v*'
 
 permissions:
-  contents: write  # 允许创建 release 和上传资产
+  contents: write
 
 jobs:
   goreleaser:
-    runs-on: macos-latest  # 使用 macOS 运行器，因为需要访问 SMC
+    runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0  # 获取完整的 git 历史，GoReleaser 需要
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'  # 使用项目所需的 Go 版本
+          go-version: '1.24'
           cache: true
 
-      - name: Run tests
-        run: go test -v ./...
-        # Note: SMC-dependent tests will be skipped on GitHub Actions runners
-        # due to virtualization restrictions preventing hardware access
+      - name: L0 Static Analysis & License Purity Gates
+        run: |
+          bash scripts/analyze_cgo.sh
+          bash scripts/check_licenses.sh
+
+      - name: L1 Race, Golden Replay & Promlint Tests
+        run: go test -race -v ./...
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6

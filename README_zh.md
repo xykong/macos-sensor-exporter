@@ -1,252 +1,74 @@
 # macos-sensor-exporter
 
-一个用于 macOS 硬件传感器的 Prometheus 导出器，支持从系统管理控制器（SMC）读取温度、电压、电流、功率、电池和风扇指标。
+面向 macOS 与 Apple Silicon / Intel 物理机的**无 root、MIT 许可、生产级**硬件与平台健康 Prometheus 采集器，作为 `node_exporter` 的零泄漏伴生组件。
 
 [English](README.md) | 简体中文
 
-## 功能特性
+## 定位与设计原则
 
-- 以 Prometheus 格式导出 macOS 硬件传感器指标
-- 支持多种传感器类型：
-  - 温度（°C）
-  - 电压（V）
-  - 电流（A）
-  - 功率（W）
-  - 风扇转速（RPM）
-  - 电池信息
-- 健康检查端点
-- 支持通过 CLI 参数、配置文件或环境变量进行配置
-- 可在终端直接显示传感器信息（支持表格、JSON 或 ASCII 格式）
+`node_exporter` 负责 POSIX/BSD 操作系统指标（CPU 时间、内存、文件系统、网络）；`macos-sensor-exporter` 专注补齐 macOS 硬件层与平台健康盲区：
 
-## 系统要求
+- **100% 洁净 MIT 实现**：彻底移除 `iSMC`（GPL-3.0）与 `gosmc`（GPL-2.0+），零 GPL 依赖。
+- **零泄漏 CGo / CoreFoundation 纪律**：全部 C/Objective-C 代码标注 `CF_RETURNS_RETAINED` 并通过 `clang --analyze` 0 告警门禁；每次抓取确定性释放 `WindowServer` HID 连接（Intel 等无 HID 传感器机型自动短路，零无效 IPC）。
+- **AppleSMC 动态键发现**：启动时通过 `#KEY` + `READ_INDEX` 一次性发现本机真实传感器键，严格隔离 Intel 与 Apple Silicon（M1–M6）命名空间，配备物理量程守卫与门控保护，SMC 热读取提速 10 倍以上。
+- **生产级 HTTP 服务与规范指标**：内置 `singleflight` + TTL 并发合并、显式 HTTP 超时、`--listen-address`、`SIGINT`/`SIGTERM` 优雅关闭、`--version` 版本注入，v2 指标全量通过 Prometheus 官方 `promlint`（0 告警）。
 
-- macOS（在 macOS 10.13+ 上测试通过）
-- Go 1.22+（用于从源码构建）
-- 可能需要 root/管理员权限来访问 SMC 传感器
+## 采集器清单
 
-## 安装
+### 默认启用（Tier 1 — 无 root、稳定）
 
-### 使用 Homebrew（推荐）
+| 采集器 | 数据源 | 核心指标 |
+|---|---|---|
+| `smc` | AppleSMC (`IOKit`) | 温度（`_celsius`）、功率（`_watts`）、电压（`_volts`）、电流（`_amperes`）、风扇（保留 0 RPM 停转读数）、风扇模式（`auto`/`manual`）、`Ftst` |
+| `hid` | Apple Silicon `IOHIDEventSystem` | PMU 芯片温度、电流、电压（零传感器主机自动短路跳过） |
+| `thermal` | `<libkern/OSThermalNotification.h>` | 系统热压力等级 `macos_thermal_pressure_level`（`0=nominal` .. `4=sleeping`） |
+| `hardware` | `sysctl` | 机型/芯片/系统版本与动态 `hw.perflevel` 核心层级（原生支持 Apple M5 `Super`/`Performance`） |
+| `gpu` | `IOAccelerator` / `AGXAccelerator` | GPU Device/Renderer/Tiler 利用率、统一内存分配/使用量、GPU 异常恢复计数 `recoveryCount` |
+| `battery` | `AppleSmartBattery` | 电池健康度、电量、循环次数、温度、功率及 USB-C PD 适配器 W/V/A（台式机无电池自动静默） |
+| `storage` | `IOBlockStorageDriver` & `NVMeSMARTLib` | 磁盘累计读写/错误/重试 + 无 root NVMe SMART 温度、寿命消耗比例、剩余备块、累计 TBW、通电时长、异常断电、媒体错误 |
+| `self` | `mach_port_names` & `task_info` | 进程自身 Mach port 水位、RSS、各采集器耗时/成功率/丢弃计数与 `build_info` |
+
+### 按需开启（Tier 2 — Opt-In）
+
+| 参数 | 采集器 | 说明与边界 |
+|---|---|---|
+| `--collector-ioreport` | `ioreport` | 运行时 `dlopen` 加载 `/usr/lib/libIOReport.dylib`（无私有库链接硬依赖），输出单调累计能量、非阻塞平均功耗、GPU CLTM 热节流及 `UVWarn` 欠压告警。注：macOS 26/27 非 root 下部分 CPU/ANE 通道会被系统冻结为 0，采集器会自动排除冻结通道；重载 AI/矩阵计算下建议与 SMC `PSTR` 整机总功耗对照观察。 |
+| `--collector-gui` | `gui` | 通过公开 `SystemConfiguration` / `CoreGraphics` 框架检测交互式桌面 console 会话是否在线（零接触 WindowServer 私有连接），适合依赖 GUI 的 Mac CI 构建节点。 |
+
+## 使用方式
 
 ```bash
-# 添加 tap
-brew tap xykong/tap
+# 终端实时查看全部硬件与平台遥测（支持 table / json）
+macos-sensor-exporter show
+macos-sensor-exporter show --collector-ioreport --collector-gui -o json
 
-# 安装
-brew install macos-sensor-exporter
-
-# 作为服务启动（开机自动启动）
-brew services start macos-sensor-exporter
-
-# 或者手动运行
+# 启动生产级 Prometheus 采集器（默认 :9101/metrics，v2 规范指标）
 macos-sensor-exporter start
+
+# 指定监听地址并启用可选采集器
+macos-sensor-exporter start \
+  --listen-address 127.0.0.1:9101 \
+  --collector-ioreport \
+  --collector-gui
+
+# 从 v1 看板平滑迁移（同时暴露 v2 macos_* 与兼容 legacy sensor_*）
+macos-sensor-exporter start --metrics-mode both
+
+# 查看版本与构建信息
+macos-sensor-exporter --version
 ```
 
-**管理服务：**
+## 验证与开发门禁
 
 ```bash
-# 查看服务状态
-brew services list
-
-# 停止服务
-brew services stop macos-sensor-exporter
-
-# 重启服务
-brew services restart macos-sensor-exporter
-
-# 查看日志
-tail -f $(brew --prefix)/var/log/macos-sensor-exporter.log
+make analyze    # L0: Clang Static Analyzer 扫描全部 C/ObjC 文件（0 告警）
+make licenses   # L0: MIT 许可证纯净度门禁（0 GPL 依赖）
+make race       # L1: Go 竞态检测 + 多机型 Golden Replay + 官方 promlint（0 告警）
+make lint       # L1: golangci-lint
+make soak       # L2: 真机高频并发 + WindowServer IOHID 配平 + self_mach_ports + leaks(1)
+make build-all  # 交叉编译 arm64 + amd64 Darwin 二进制
 ```
-
-### 从源码构建
-
-```bash
-git clone https://github.com/xykong/macos-sensor-exporter.git
-cd macos-sensor-exporter
-go build -o macos-sensor-exporter .
-```
-
-### 使用 Go Install
-
-```bash
-go install github.com/xykong/macos-sensor-exporter@latest
-```
-
-## 使用方法
-
-### 启动 Prometheus 导出器
-
-在默认端口（9101）上启动导出器服务：
-
-```bash
-./macos-sensor-exporter start
-```
-
-使用自定义端口和指标路径：
-
-```bash
-./macos-sensor-exporter start --port 8080 --pattern /custom-metrics
-```
-
-启用详细日志：
-
-```bash
-./macos-sensor-exporter start -v
-```
-
-### 显示传感器信息
-
-直接在终端显示传感器信息：
-
-```bash
-# ASCII 格式（默认）
-./macos-sensor-exporter show
-
-# 表格格式
-./macos-sensor-exporter show -o table
-
-# JSON 格式
-./macos-sensor-exporter show -o json
-```
-
-## 配置
-
-导出器可以通过以下方式配置（优先级从高到低）：
-
-1. **命令行参数**（最高优先级）
-2. **环境变量**（使用 `VIPER_` 前缀）
-3. **配置文件**（最低优先级）
-
-### 配置文件
-
-在家目录或当前目录创建 `.macos-sensor-exporter.yaml` 文件：
-
-```yaml
-port: 9101
-pattern: /metrics
-```
-
-或指定自定义配置文件位置：
-
-```bash
-./macos-sensor-exporter start --config /path/to/config.yaml
-```
-
-## Prometheus 配置
-
-在 `prometheus.yml` 中添加以下配置：
-
-```yaml
-scrape_configs:
-  - job_name: 'macos-sensors'
-    static_configs:
-      - targets: ['localhost:9101']
-```
-
-## 导出的指标
-
-导出器提供以下格式的指标：
-
-```
-sensor_<类别>_<描述>_<单位>{index="<编号>"} <数值>
-```
-
-示例指标：
-
-```
-sensor_temperature_cpu_die_celsius 45.5
-sensor_voltage_cpu_core_volts 1.2
-sensor_power_cpu_total_watt 15.3
-sensor_fans_speed_rpm{index="0"} 1800
-sensor_battery_charge_amperes 2.5
-```
-
-### 指标类别
-
-- **Temperature（温度）**：CPU、GPU 和其他组件的温度
-- **Voltage（电压）**：CPU 核心、GPU 和系统电压
-- **Current（电流）**：电池和电源供应电流
-- **Power（功率）**：CPU、GPU 和系统总功耗
-- **Fans（风扇）**：所有已安装风扇的转速
-- **Battery（电池）**：电池状态和指标
-
-## 端点
-
-- `/metrics` - Prometheus 指标端点（默认，可配置）
-- `/healthz` - 健康检查端点（返回 200 OK）
-
-## 开发
-
-### 构建
-
-```bash
-make build
-```
-
-### 运行测试
-
-```bash
-go test ./...
-```
-
-### 使用详细日志运行
-
-```bash
-./macos-sensor-exporter start -v
-```
-
-## 项目结构
-
-```
-.
-├── main.go              # 入口点
-├── cmd/                 # CLI 命令
-│   ├── root.go         # 根命令和配置
-│   ├── start.go        # 启动导出器服务
-│   └── show.go         # 显示传感器信息
-└── exporter/           # Prometheus 导出器逻辑
-    └── exporter.go     # Collector 实现
-```
-
-## 故障排除
-
-### 权限被拒绝
-
-如果遇到访问 SMC 传感器的权限错误，尝试使用 `sudo` 运行：
-
-```bash
-sudo ./macos-sensor-exporter start
-```
-
-### 没有可用的指标
-
-确保你的 Mac 支持 SMC 传感器访问。某些虚拟化或较旧的 Mac 型号可能只有有限的传感器可用性。
-
-### 连接被拒绝
-
-检查端口是否已被占用：
-
-```bash
-lsof -i :9101
-```
-
-## 贡献
-
-欢迎贡献！请随时提交 Pull Request。
 
 ## 许可证
 
-详见 [LICENSE](LICENSE) 文件。
-
-## 致谢
-
-本项目使用：
-- [iSMC](https://github.com/dkorunic/iSMC) - 用于 SMC 传感器访问
-- [Prometheus client_golang](https://github.com/prometheus/client_golang) - 用于指标导出
-- [Cobra](https://github.com/spf13/cobra) - 用于 CLI
-- [Viper](https://github.com/spf13/viper) - 用于配置管理
-
-## 相关项目
-
-- [node_exporter](https://github.com/prometheus/node_exporter) - 用于硬件和操作系统指标的 Prometheus 导出器（Linux）
-- [iSMC](https://github.com/dkorunic/iSMC) - macOS SMC 工具和库
+MIT License — 详见 [LICENSE](LICENSE)。

@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main, v2]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+
+      - name: L0 Clang Static Analyzer (CoreFoundation & CGo ownership)
+        run: bash scripts/analyze_cgo.sh
+
+      - name: L0 License Purity Check (MIT / zero GPL)
+        run: bash scripts/check_licenses.sh
+
+      - name: L1 Go Vet & Cross-Arch Build (arm64 + amd64)
+        run: |
+          go vet ./...
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -o /dev/null .
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go build -o /dev/null .
+
+      - name: L1 Unit, Golden Replay, Promlint & Race Tests
+        run: go test -race -v ./...

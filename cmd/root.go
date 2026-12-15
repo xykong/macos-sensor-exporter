@@ -1,38 +1,46 @@
-/*
-Copyright © 2022 NAME HERE <EMAIL ADDRESS>
-*/
 package cmd
 
 import (
+	"fmt"
+	"log/slog"
 	"os"
 
-	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+
+	"github.com/xykong/macos-sensor-exporter/internal/exporter"
 )
 
 var (
-	// Used for flags.
-	cfgFile string
-	verbose bool
+	cfgFile   string
+	verbose   bool
+	logFormat string
+	buildInfo = exporter.BuildInfo{
+		Version: "dev",
+		Commit:  "none",
+		Date:    "unknown",
+	}
+	logger = slog.Default()
 )
 
-// rootCmd represents the base command when called without any subcommands
-var rootCmd = &cobra.Command{
-	Use:   "macos-sensor-exporter",
-	Short: "Prometheus exporter for macOS sensor",
-	Long: `Prometheus exporter for macOS sensor,
-contains: Voltage, Battery, Current, Fans, Power, Temperature.`,
-	// Uncomment the following line if your bare application
-	// has an action associated with it:
-	// Run: func(cmd *cobra.Command, args []string) { },
+// SetBuildInfo supplies ldflags-injected build metadata to rootCmd and metrics.
+func SetBuildInfo(bi exporter.BuildInfo) {
+	buildInfo = bi
+	rootCmd.Version = fmt.Sprintf("%s (commit %s, built %s, %s)", bi.Version, bi.Commit, bi.Date, bi.GoVersion)
 }
 
-// Execute adds all child commands to the root command and sets flags appropriately.
-// This is called by main.main(). It only needs to happen once to the rootCmd.
+var rootCmd = &cobra.Command{
+	Use:   "macos-sensor-exporter",
+	Short: "Production-grade Prometheus hardware & platform telemetry exporter for macOS",
+	Long: `macos-sensor-exporter v2 is a rootless, MIT-licensed Prometheus exporter for
+macOS and Apple Silicon / Intel hardware telemetry:
+  SMC sensors, IOHID sensors, thermal pressure, GPU utilization/memory,
+  battery & USB-C PD power, NVMe SMART & storage I/O, optional IOReport
+  energy/throttling, and optional GUI session health.`,
+}
+
 func Execute() {
-	err := rootCmd.Execute()
-	if err != nil {
+	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
 	}
 }
@@ -40,50 +48,43 @@ func Execute() {
 func init() {
 	cobra.OnInitialize(initConfig)
 
-	// Here you will define your flags and configuration settings.
-	// Cobra supports persistent flags, which, if defined here,
-	// will be global for your application.
-
-	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.macos-sensor-exporter.yaml)")
-	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "verbose output")
-
-	// Cobra also supports local flags, which will only run
-	// when this action is called directly.
-	// rootCmd.Flags().BoolP("toggle", "t", false, "Help message for toggle")
+	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default: $HOME/.macos-sensor-exporter.yaml)")
+	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable debug logging")
+	rootCmd.PersistentFlags().StringVar(&logFormat, "log-format", "text", "log format: text or json")
 }
 
 func initConfig() {
+	level := slog.LevelInfo
+	if verbose {
+		level = slog.LevelDebug
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	if logFormat == "json" {
+		logger = slog.New(slog.NewJSONHandler(os.Stderr, opts))
+	} else {
+		logger = slog.New(slog.NewTextHandler(os.Stderr, opts))
+	}
+	slog.SetDefault(logger)
+
 	if cfgFile != "" {
-		// Use config file from the flag.
 		viper.SetConfigFile(cfgFile)
 	} else {
-		// Find home directory
-		home, err := os.UserHomeDir()
-		if err == nil {
+		if home, err := os.UserHomeDir(); err == nil {
 			viper.AddConfigPath(home)
 		}
-		// Also search in current directory
 		viper.AddConfigPath(".")
 		viper.SetConfigType("yaml")
 		viper.SetConfigName(".macos-sensor-exporter")
 	}
 
+	viper.SetEnvPrefix("MACOS_SENSOR")
 	viper.AutomaticEnv()
 
 	if err := viper.ReadInConfig(); err != nil {
-		if _, ok := err.(viper.ConfigFileNotFoundError); ok {
-			// Config file not found; using defaults
-			log.Debug("No config file found, using defaults and flags")
-		} else {
-			// Config file was found but another error occurred
-			log.WithError(err).Warn("Error reading config file, using defaults and flags")
+		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
+			logger.Warn("failed to read config file, using defaults/flags", "error", err)
 		}
 	} else {
-		log.Infof("Using config file: %s", viper.ConfigFileUsed())
-	}
-
-	if verbose {
-		log.SetLevel(log.DebugLevel)
-		log.Debug("Verbose logging enabled")
+		logger.Info("loaded config file", "path", viper.ConfigFileUsed())
 	}
 }

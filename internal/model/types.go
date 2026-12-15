@@ -1,0 +1,285 @@
+package model
+
+import (
+	"context"
+	"math"
+	"time"
+)
+
+// Category classifies hardware sensor readings.
+type Category string
+
+const (
+	CategoryTemperature Category = "temperature"
+	CategoryPower       Category = "power"
+	CategoryVoltage     Category = "voltage"
+	CategoryCurrent     Category = "current"
+	CategoryFan         Category = "fan"
+)
+
+// Unit represents standard Prometheus base units.
+type Unit string
+
+const (
+	UnitCelsius Unit = "celsius"
+	UnitWatts   Unit = "watts"
+	UnitVolts   Unit = "volts"
+	UnitAmperes Unit = "amperes"
+	UnitRPM     Unit = "rpm"
+)
+
+// Reading is a strongly-typed hardware sensor reading with zero string round-tripping.
+type Reading struct {
+	Category Category `json:"category"`
+	Source   string   `json:"source"`   // "smc", "hid"
+	Group    string   `json:"group"`    // "cpu", "gpu", "pmu", "nand", "battery", "system", "ambient", "power_supply", "thunderbolt", "pcie", "other"
+	Sensor   string   `json:"sensor"`   // normalized semantic sensor name, e.g. "pcore_1", "system_total"
+	Key      string   `json:"key"`      // raw hardware key, e.g. "Tp1i", "PSTR", or HID product name
+	Value    float64  `json:"value"`    // decoded numeric value
+	Unit     Unit     `json:"unit"`     // base unit
+	LegacyID string   `json:"legacyId"` // optional human description for legacy v1 metric compatibility
+}
+
+// FanReading describes one physical cooling fan.
+type FanReading struct {
+	Index      int     `json:"index"` // 1-based fan index
+	CurrentRPM float64 `json:"currentRpm"`
+	MinRPM     float64 `json:"minRpm,omitempty"`
+	MaxRPM     float64 `json:"maxRpm,omitempty"`
+	TargetRPM  float64 `json:"targetRpm,omitempty"`
+	HasMin     bool    `json:"hasMin,omitempty"`
+	HasMax     bool    `json:"hasMax,omitempty"`
+	HasTarget  bool    `json:"hasTarget,omitempty"`
+	Mode       string  `json:"mode,omitempty"` // "auto", "manual", or ""
+}
+
+// PerfLevel describes a CPU performance tier from sysctl hw.perflevelN.*.
+type PerfLevel struct {
+	Level       int    `json:"level"`
+	Name        string `json:"name"`
+	PhysicalCPU int    `json:"physicalCpu"`
+	LogicalCPU  int    `json:"logicalCpu"`
+}
+
+// HardwareInfo captures static host hardware and OS identity.
+type HardwareInfo struct {
+	Model      string      `json:"model"`
+	Chip       string      `json:"chip"`
+	Family     string      `json:"family"`
+	Arch       string      `json:"arch"`
+	OSVersion  string      `json:"osVersion"`
+	OSBuild    string      `json:"osBuild"`
+	PerfLevels []PerfLevel `json:"perfLevels,omitempty"`
+}
+
+// ThermalInfo captures macOS thermal pressure state (0=Nominal..4=Sleeping).
+type ThermalInfo struct {
+	Available bool   `json:"available"`
+	Level     uint64 `json:"level"`
+	LevelName string `json:"levelName"`
+}
+
+// GPUInfo captures IOAccelerator / AGXAccelerator telemetry.
+type GPUInfo struct {
+	Index                 int     `json:"index"`
+	Model                 string  `json:"model"`
+	DeviceUtilization     float64 `json:"deviceUtilization"`     // 0..1
+	RendererUtilization   float64 `json:"rendererUtilization"`   // 0..1
+	TilerUtilization      float64 `json:"tilerUtilization"`      // 0..1
+	AllocatedMemoryBytes  float64 `json:"allocatedMemoryBytes"`  // bytes
+	InUseMemoryBytes      float64 `json:"inUseMemoryBytes"`      // bytes
+	RecoveryCount         uint64  `json:"recoveryCount"`         // GPU hang/reset counter
+	HasDeviceUtilization  bool    `json:"hasDeviceUtilization"`
+	HasRendererUtil       bool    `json:"hasRendererUtil"`
+	HasTilerUtil          bool    `json:"hasTilerUtil"`
+	HasAllocatedMemory    bool    `json:"hasAllocatedMemory"`
+	HasInUseMemory        bool    `json:"hasInUseMemory"`
+	HasRecoveryCount      bool    `json:"hasRecoveryCount"`
+}
+
+// BatteryInfo captures AppleSmartBattery & USB-C PD adapter telemetry.
+// Present is false on desktop Macs (Mac Studio, Mac Pro, Mac mini).
+type BatteryInfo struct {
+	Present            bool    `json:"present"`
+	ExternalConnected  bool    `json:"externalConnected"`
+	IsCharging         bool    `json:"isCharging"`
+	FullyCharged       bool    `json:"fullyCharged"`
+	CycleCount         uint64  `json:"cycleCount"`
+	DesignCycleCount   uint64  `json:"designCycleCount"`
+	RawMaxCapacitymAh  float64 `json:"rawMaxCapacityMah"`
+	DesignCapacitymAh  float64 `json:"designCapacityMah"`
+	CurrentCapacitymAh float64 `json:"currentCapacityMah"`
+	HealthRatio        float64 `json:"healthRatio"`  // rawMax / design (0..1+)
+	ChargeRatio        float64 `json:"chargeRatio"`  // current / rawMax (0..1)
+	TemperatureCelsius float64 `json:"temperatureCelsius"`
+	PowerWatts         float64 `json:"powerWatts"`
+	AdapterWatts       float64 `json:"adapterWatts"`
+	AdapterVolts       float64 `json:"adapterVolts"`
+	AdapterAmperes     float64 `json:"adapterAmperes"`
+	HasTemperature     bool    `json:"hasTemperature"`
+	HasAdapter         bool    `json:"hasAdapter"`
+}
+
+// StorageDeviceInfo captures IOBlockStorageDriver statistics and optional NVMe SMART telemetry.
+type StorageDeviceInfo struct {
+	Device              string  `json:"device"`
+	Model               string  `json:"model"`
+	BytesReadTotal      uint64  `json:"bytesReadTotal"`
+	BytesWrittenTotal   uint64  `json:"bytesWrittenTotal"`
+	OpsReadTotal        uint64  `json:"opsReadTotal"`
+	OpsWrittenTotal     uint64  `json:"opsWrittenTotal"`
+	ErrorsReadTotal     uint64  `json:"errorsReadTotal"`
+	ErrorsWrittenTotal  uint64  `json:"errorsWrittenTotal"`
+	RetriesReadTotal    uint64  `json:"retriesReadTotal"`
+	RetriesWrittenTotal uint64  `json:"retriesWrittenTotal"`
+	HasIOStats          bool    `json:"hasIoStats"`
+
+	// NVMe SMART fields (populated when device supports NVMe SMART).
+	HasSMART               bool    `json:"hasSmart"`
+	TemperatureCelsius     float64 `json:"temperatureCelsius,omitempty"`
+	AvailableSpareRatio    float64 `json:"availableSpareRatio,omitempty"`    // 0..1
+	SpareThresholdRatio    float64 `json:"spareThresholdRatio,omitempty"`    // 0..1
+	PercentageUsedRatio    float64 `json:"percentageUsedRatio,omitempty"`    // 0..1+ (1.0 = 100% rated wear)
+	CriticalWarning        uint8   `json:"criticalWarning,omitempty"`
+	MediaErrorsTotal       uint64  `json:"mediaErrorsTotal,omitempty"`
+	DataBytesWrittenTotal  float64 `json:"dataBytesWrittenTotal,omitempty"`  // NVMe SMART lifetime bytes written
+	DataBytesReadTotal     float64 `json:"dataBytesReadTotal,omitempty"`     // NVMe SMART lifetime bytes read
+	PowerOnHoursTotal      uint64  `json:"powerOnHoursTotal,omitempty"`
+	UnsafeShutdownsTotal   uint64  `json:"unsafeShutdownsTotal,omitempty"`
+}
+
+// IOReportEnergyChannel represents a monotonic energy counter from libIOReport.
+type IOReportEnergyChannel struct {
+	Subsystem    string  `json:"subsystem"`    // e.g. "gpu", "cpu", "ane", "dram", "other"
+	Channel      string  `json:"channel"`      // normalized channel name
+	EnergyJoules float64 `json:"energyJoules"` // cumulative joules
+	PowerWatts   float64 `json:"powerWatts"`   // derived delta watts between scrapes (0 on first sample)
+	HasPower     bool    `json:"hasPower"`
+	Active       bool    `json:"active"`       // false when channel appears frozen/restricted on macOS 26/27
+}
+
+// IOReportThrottleInfo represents GPU CLTM / UVWarn counters from libIOReport.
+type IOReportThrottleInfo struct {
+	Available       bool   `json:"available"`
+	UVWarnInstances uint64 `json:"uvWarnInstances"`
+	UVWarnActive    uint64 `json:"uvWarnActive"`
+	CLTMStatesCount int    `json:"cltmStatesCount"`
+	CLTMNonZero     bool   `json:"cltmNonZero"` // true if any throttled CLTM state observed
+}
+
+// IOReportData aggregates opt-in libIOReport telemetry.
+type IOReportData struct {
+	Available bool                    `json:"available"`
+	Energy    []IOReportEnergyChannel `json:"energy,omitempty"`
+	Throttle  IOReportThrottleInfo    `json:"throttle"`
+}
+
+// GUISessionInfo captures active macOS console GUI session status.
+type GUISessionInfo struct {
+	Available   bool   `json:"available"`
+	Active      bool   `json:"active"`
+	ConsoleUser string `json:"consoleUser,omitempty"`
+	ConsoleUID  uint32 `json:"consoleUid,omitempty"`
+	OnConsole   bool   `json:"onConsole"`
+	LoginDone   bool   `json:"loginDone"`
+}
+
+// SelfStats captures the exporter's own Mach port and memory footprint.
+type SelfStats struct {
+	Available           bool   `json:"available"`
+	MachPortCount       uint64 `json:"machPortCount"`
+	ResidentMemoryBytes uint64 `json:"residentMemoryBytes"`
+}
+
+// CollectorStats records per-collector execution timing, outcome, and dropped readings.
+type CollectorStats struct {
+	Name            string        `json:"name"`
+	Duration        time.Duration `json:"duration"`
+	Success         bool          `json:"success"`
+	Error           string        `json:"error,omitempty"`
+	DroppedReadings uint64        `json:"droppedReadings,omitempty"`
+}
+
+// Snapshot holds one complete, coherent scrape across all enabled collectors.
+type Snapshot struct {
+	CollectedAt time.Time        `json:"collectedAt"`
+	Hardware    HardwareInfo     `json:"hardware"`
+	Readings    []Reading        `json:"readings,omitempty"`
+	Fans        []FanReading     `json:"fans,omitempty"`
+	FanForce    *bool            `json:"fanForce,omitempty"`
+	Thermal     ThermalInfo      `json:"thermal"`
+	GPUs        []GPUInfo        `json:"gpus,omitempty"`
+	Battery     BatteryInfo      `json:"battery"`
+	Storage     []StorageDeviceInfo `json:"storage,omitempty"`
+	IOReport    IOReportData     `json:"ioreport"`
+	GUISession  GUISessionInfo   `json:"guiSession"`
+	Self        SelfStats        `json:"self"`
+	Collectors  []CollectorStats `json:"collectors,omitempty"`
+}
+
+// Collector is implemented by every modular hardware/platform telemetry collector.
+type Collector interface {
+	Name() string
+	DefaultEnabled() bool
+	Collect(ctx context.Context, snap *Snapshot) (dropped uint64, err error)
+}
+
+// GuardThresholds defines domain plausibility bounds to reject sentinel or cross-arch corrupt readings.
+const (
+	MinTempCelsius   = 5.0
+	MaxTempCelsius   = 130.0
+	MinPowerWatts    = 0.001
+	MaxPowerWatts    = 1500.0
+	MinVoltageVolts  = 0.1
+	MaxVoltageVolts  = 60.0
+	MinCurrentAmps   = 0.001
+	MaxCurrentAmps   = 200.0
+	MinFanRPM        = 0.0
+	MaxFanRPM        = 20000.0
+	GatedTempCelsius = 40.0
+)
+
+// ValidateReading enforces finite numeric and domain-specific physical bounds.
+func ValidateReading(cat Category, val float64) (bool, string) {
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		return false, "non_finite"
+	}
+	switch cat {
+	case CategoryTemperature:
+		if val == -127.0 || val == 127.0 || val == 128.0 {
+			return false, "sentinel"
+		}
+		if val < MinTempCelsius || val > MaxTempCelsius {
+			return false, "out_of_range"
+		}
+		return true, ""
+	case CategoryPower:
+		if val < 0 {
+			val = -val
+		}
+		if val < MinPowerWatts || val > MaxPowerWatts {
+			return false, "out_of_range"
+		}
+		return true, ""
+	case CategoryVoltage:
+		if val < MinVoltageVolts || val > MaxVoltageVolts {
+			return false, "out_of_range"
+		}
+		return true, ""
+	case CategoryCurrent:
+		if val < 0 {
+			val = -val
+		}
+		if val < MinCurrentAmps || val > MaxCurrentAmps {
+			return false, "out_of_range"
+		}
+		return true, ""
+	case CategoryFan:
+		if val < MinFanRPM || val > MaxFanRPM {
+			return false, "out_of_range"
+		}
+		return true, ""
+	default:
+		return true, ""
+	}
+}

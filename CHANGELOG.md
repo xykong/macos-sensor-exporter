@@ -1,5 +1,39 @@
 # Changelog
 
+## [2.0.0] - 2026-12-15
+
+### Breaking Changes
+
+- **Clean-Room MIT Architecture (Zero GPL Dependencies)**: Completely decoupled from `iSMC` (GPL-3.0) and `gosmc` (GPL-2.0+). Rebuilt all hardware and platform telemetry collectors from first principles under clean MIT licensing.
+- **Standardized Prometheus v2 Metric Schema**: Replaced dynamic string-parsed `sensor_*` metric names with strongly-typed, low-cardinality `macos_*` metrics that pass official Prometheus `promlint` with 0 warnings (e.g. `macos_sensor_temperature_celsius{source,group,sensor,key}`, `macos_sensor_power_watts`, `macos_sensor_fan_rpm`).
+  - Pass `--metrics-mode=legacy` or `--metrics-mode=both` during migration to preserve backward-compatible `sensor_*` metrics.
+
+### Added
+
+- **Dynamic AppleSMC Key Discovery**: Discovers actual host SMC keys once at startup via `#KEY` + `READ_INDEX`, eliminating hundreds of wasted probe syscalls per scrape (~14x faster SMC reads) and auto-adapting to M4/M5/M6 chips while strictly isolating Intel vs Apple Silicon namespaces.
+- **Rootless macOS Platform Collectors (Default Enabled)**:
+  - `thermal`: macOS Thermal Pressure level (`0=nominal` .. `4=sleeping`) via `<libkern/OSThermalNotification.h>`.
+  - `hardware`: Dynamic `sysctl` host/chip metadata and `hw.perflevel{N}.*` core topology (supports Apple M5 `Super` + `Performance` tiers).
+  - `gpu`: `IOAccelerator` / `AGXAccelerator` device/renderer/tiler utilization, allocated/in-use unified memory, and GPU hang/reset `recoveryCount`.
+  - `battery`: `AppleSmartBattery` health ratio, cycle count, charge ratio, temperature, power, and USB-C PD adapter watts/volts/amperes (automatically silent on desktop Macs).
+  - `storage`: `IOBlockStorageDriver` I/O bytes/ops/errors/retries and rootless NVMe SMART health (temperature, wear percentage used, available spare, lifetime TBW, power-on seconds, unsafe shutdowns, media errors).
+  - `self`: Self-observability metrics including `macos_sensor_exporter_self_mach_ports`, RSS, per-collector duration/success/dropped counters, and `macos_sensor_exporter_build_info`.
+- **Opt-In Collectors**:
+  - `--collector-ioreport`: Dynamically loaded `libIOReport.dylib` monotonic energy counters, non-blocking derived average power, GPU CLTM thermal clamping, and UVWarn counters (automatically excludes channels frozen on rootless macOS 26/27).
+  - `--collector-gui`: Active macOS console GUI user session monitoring via public `SystemConfiguration` / `CoreGraphics` frameworks (zero private WindowServer IPC).
+- **Verification & Safety Gates**:
+  - `scripts/analyze_cgo.sh` (L0 Clang Static Analyzer with `CF_RETURNS_RETAINED` ownership checks, 0 warnings).
+  - `scripts/check_licenses.sh` (L0 zero-GPL dependency purity check).
+  - `scripts/verify_soak.sh` (L2 real-host concurrency, `WindowServer` `added==removed`, `self_mach_ports`, and `leaks --atExit` soak check).
+  - Offline Golden Replay tests covering Intel Xeon corrupt-temp guards, M4/M5 silicon mapping, and malformed payload safety.
+
+### Fixed
+
+- Fixed `--version` and GoReleaser ldflags injection (`main.version`, `main.commit`, `main.date`).
+- Fixed corrupt cross-architecture SMC temperature readings (e.g. `59,701 °C` on Intel Xeon, `4 °C` / gated `40 °C` on Apple M4 Max) via chip-family isolation, signed fixed-point/ioft decoding, and physical plausibility guards.
+- Fixed Intel Mac unnecessary `WindowServer` HID IPC by auto-short-circuiting when initial HID probe reports zero services.
+- Hardened HTTP server with timeouts (`ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`), `--listen-address`, `singleflight` + TTL scrape coalescing, and graceful `SIGINT`/`SIGTERM` shutdown.
+
 ## [1.1.1] - 2026-12-14
 
 ### Fixed
